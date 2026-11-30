@@ -19,6 +19,18 @@ sealed, and a command gets them in its environment without the agent ever seeing
 - `amsyos bg start --env NAME -- <command>` does the same for a watched task (bg.py): its
   supervisor fetches the values at start and writes the output into its log masked.
 
+`.env` files (a customer's feedback, 2026-11-30), the values still set by a person only:
+- `amsyos secret import [.env] [--only NAME …] [--bind]`: a person at a terminal signs in
+  once (name and password, or key: a manager's or an admin's) and each NAME=value of the
+  file is stored through its own `secret.ask` link, never printed; an agent's shell, which
+  is no terminal, is told to hand it to the person.
+- `amsyos secret env`: `.env.example`, the names only; `--plaintext` writes `.env` with the
+  values (mode 600) for a person at a terminal who types yes, never for an agent's shell.
+- `amsyos secret bind NAME[=VAR] … [--rm]`: the project's secrets in `.amsyos/secrets`
+  (names only): `secret run` and `bg start` without `--env` load them.
+- `amsyos secret diff [.env]`: the names only in the file, only in the workspace, the same
+  or different (values compared here, never printed; each compare counts as a use).
+
 The limit, plainly: this protects against accidents (a printed log, a pasted output, an
 environment dump), not against an agent that means to print a value (it could encode it,
 or write it to a file). On this machine it is the same exposure as a key in a `.env`, minus
@@ -29,6 +41,7 @@ loaded only to call.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import getpass
 import os
@@ -37,6 +50,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from amsyos_cli.common import CliError, Out, credentials, obj, seq, short
@@ -55,7 +69,14 @@ LIMIT = (
     "exposure as a key in a .env, minus the file. Values shorter than 6 characters are not "
     "masked."
 )
-RUN_USAGE = "amsyos secret run --env NAME [--env NAME=VAR ...] -- <command...>"
+RUN_USAGE = (
+    "amsyos secret run [--env NAME [--env NAME=VAR ...]] -- <command...> (no --env: the "
+    "project's bound secrets, amsyos secret bind NAME)"
+)
+ENV_FILE = ".env"
+BOUND_FILE = Path(".amsyos") / "secrets"
+MOST_IMPORT = 50
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
 # ---------------------------------------------------------------- names
@@ -262,10 +283,246 @@ def run_masked(argv: list[str], env: dict[str, str], values: dict[str, str]) -> 
     return code if code >= 0 else 128 - code
 
 
-# ---------------------------------------------------------------- the commands
+# ---------------------------------------------------------------- .env files and the project
+def read_env(path: Path) -> list[tuple[str, str]]:
+    """The NAME=value lines of a `.env`: `export ` allowed, `#` lines skipped, quotes taken
+    off (in "...", \\n, \\" and \\\\ read), an unquoted value ends before ` #`."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise CliError("INVALID_INPUT", f"cannot read {path}: {exc.strerror or exc}") from None
+    pairs: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        found = _ENV_LINE.match(line)
+        if found is None:
+            continue
+        name, raw = found.group(1), found.group(2).strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            value = raw[1:-1]
+            if raw[0] == '"':
+                value = value.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+        pairs.append((name, value))
+    return pairs
+
+
+def project_root() -> Path:
+    """The repository around here (git's top, or a bound project's folder), else here."""
+    from amsyos_cli import repo  # noqa: PLC0415 - git, only when a command needs it
+
+    found = repo.find(".")
+    return found.root if found is not None else Path.cwd().resolve()
+
+
+def bound() -> tuple[Path, list[str]]:
+    """The project's bound secrets (`.amsyos/secrets`): NAME or NAME=VAR, one a line."""
+    path = project_root() / BOUND_FILE
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return path, []
+    return path, [x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")]
+
+
+def specs_or_bound(given: list[str]) -> list[tuple[str, str]]:
+    """`--env` as given; none given: the project's bound secrets (`amsyos secret bind`)."""
+    if given:
+        return env_specs(given)
+    _, items = bound()
+    return env_specs(items) if items else []
+
+
+def _write_bound(path: Path, items: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "# The secrets `amsyos secret run` and `amsyos bg start` load here without --env: names\n"
+        "# only, never a value (amsyos secret bind NAME[=VAR] / --rm).\n"
+        + "".join(f"{x}\n" for x in items),
+        encoding="utf-8",
+    )
+
+
+async def fetch_all(names: list[str]) -> dict[str, str]:
+    """`fetch` in rounds of the route's most names."""
+    values: dict[str, str] = {}
+    for i in range(0, len(names), MOST_NAMES):
+        values.update(await fetch(names[i : i + MOST_NAMES]))
+    return values
+
+
+async def _set_names(out: Out) -> list[str]:
+    told = await _ask(LIST, {}, out)
+    return [str(obj(r).get("name")) for r in seq(told.get("secrets")) if obj(r).get("set")]
+
+
+async def cmd_import(args: argparse.Namespace, out: Out) -> int:
+    path = Path(args.file)
+    pairs = read_env(path)
+    if args.only:
+        wanted = set(args.only)
+        pairs = [(n, v) for n, v in pairs if n in wanted]
+    good = list(dict((n, v) for n, v in pairs if NAME.match(n) and v).items())
+    skipped = sorted({n for n, v in pairs if not (NAME.match(n) and v)})
+    if not good:
+        raise CliError(
+            "INVALID_INPUT",
+            f"no NAME=value in {path} to import (a name: A-Z first, then A-Z, 0-9 or _)",
+        )
+    if len(good) > MOST_IMPORT:
+        raise CliError("INVALID_INPUT", f"at most {MOST_IMPORT} secrets an import: use --only")
+    names = [n for n, _ in good]
+    if not _terminal():
+        raise CliError(
+            "NO_TERMINAL",
+            "importing stores values in your person's name, so a person at a terminal runs it: "
+            f"give them `amsyos secret import {args.file}` for their own terminal (it asks for "
+            f"their sign-in once). It would store: {', '.join(names)}"
+            + (f"; it skips: {', '.join(skipped)}" if skipped else ""),
+        )
+    who = _sign_in_typed()
+    stored: list[str] = []
+    failed: list[str] = []
+    for name, value in good:
+        told = await _ask(ASK, {"name": name, "about": f"imported from {path.name}"}, out)
+        link = str(told.get("enter_url") or "")
+        try:
+            await _store(link, name, value, who, out)
+        except CliError as exc:
+            failed.append(f"{name} ({exc.code})")
+            if exc.code in {"FORBIDDEN", "NOT_STORED"}:
+                break  # the sign-in is refused: the next links would only count tries
+            continue
+        stored.append(name)
+    if args.bind and stored:
+        path_bound, items = bound()
+        kept = [x for x in items if x.partition("=")[0] not in stored] + stored
+        _write_bound(path_bound, kept[:MOST_NAMES])
+    lines = [f"stored {len(stored)} of {len(good)} from {path}, sealed: {', '.join(stored) or '-'}"]
+    if failed:
+        lines.append(f"  not stored: {', '.join(failed)}")
+    if skipped:
+        lines.append(f"  skipped (not a secret's name, or empty): {', '.join(skipped)}")
+    if stored:
+        lines.append(
+            "  use: amsyos secret run -- <command>"
+            + (
+                "  (bound here)"
+                if args.bind
+                else f"  (bind them: amsyos secret bind {stored[0]} ...)"
+            )
+        )
+    out.emit({"stored": stored, "failed": failed, "skipped": skipped}, *lines)
+    return 1 if failed else 0
+
+
+async def cmd_env(args: argparse.Namespace, out: Out) -> int:
+    if args.env:
+        names = list(dict.fromkeys(n for n, _ in env_specs(list(args.env))))
+    else:
+        _, items = bound()
+        names = [x.partition("=")[0] for x in items] or await _set_names(out)
+    if not names:
+        raise CliError("INVALID_INPUT", "no secrets yet: amsyos secret set NAME, or secret import")
+    target = Path(args.out or (ENV_FILE if args.plaintext else ".env.example"))
+    if target.exists() and not args.force:
+        raise CliError("EXISTS", f"{target} exists: --force to write over it")
+    if not args.plaintext:
+        target.write_text(
+            "# This workspace's secrets, names only (amsyos secret env); the values stay in\n"
+            "# AMSYOS: amsyos secret run -- <command> gives them to a command.\n"
+            + "".join(f"{n}=\n" for n in names),
+            encoding="utf-8",
+        )
+        out.emit({"file": str(target), "names": names}, f"wrote {target}: {len(names)} names")
+        return 0
+    if not _terminal():
+        raise CliError(
+            "NO_TERMINAL",
+            "--plaintext writes the values where anybody on this machine, an agent too, reads "
+            "them: only a person at a terminal writes it. Prefer amsyos secret run -- <command>",
+        )
+    sys.stderr.write(
+        f"This writes {len(names)} secret values in plain text to {target}. Type yes to go on: "
+    )
+    sys.stderr.flush()
+    if (await asyncio.to_thread(input)).strip().lower() != "yes":
+        raise CliError("CANCELLED", "nothing was written")
+    values = await fetch_all(names)
+    body = "".join(f"{n}={_quoted(values[n])}\n" for n in names)
+    with contextlib.suppress(OSError):
+        target.unlink()
+    handle = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as file:
+        file.write(body)
+    out.emit(
+        {"file": str(target), "names": names, "plaintext": True},
+        f"wrote {target}: {len(names)} values in plain text (only you may read it); keep it out "
+        "of git and delete it when done",
+    )
+    return 0
+
+
+def _quoted(value: str) -> str:
+    """A value as a .env reads it back: in "...", with \\, " and new lines escaped."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+async def cmd_bind(args: argparse.Namespace, out: Out) -> int:
+    path, items = bound()
+    given = [str(x) for x in seq(args.names)]
+    env_specs(given)  # each NAME or NAME=VAR, checked
+    if given:
+        drop = {x.partition("=")[0] for x in given}
+        kept = [x for x in items if x.partition("=")[0] not in drop]
+        if not args.rm:
+            kept += given
+        if len(kept) > MOST_NAMES:
+            raise CliError("INVALID_INPUT", f"at most {MOST_NAMES} secrets bound to a project")
+        _write_bound(path, kept)
+        items = kept
+    shown = ", ".join(items) if items else "nothing (amsyos secret bind NAME [NAME=VAR ...])"
+    out.emit({"bound": items, "file": str(path)}, f"bound here ({path}): {shown}")
+    return 0
+
+
+async def cmd_diff(args: argparse.Namespace, out: Out) -> int:
+    path = Path(args.file)
+    local = dict(read_env(path))
+    names_here = {n for n in local if NAME.match(n)}
+    there = set(await _set_names(out))
+    both = sorted(names_here & there)
+    values = await fetch_all(both) if both else {}
+    same = [n for n in both if values[n] == local[n]]
+    differ = [n for n in both if values[n] != local[n]]
+    answer = {
+        "only_here": sorted(names_here - there), "only_in_workspace": sorted(there - names_here),
+        "same": same, "differ": differ,
+        "not_names": sorted(set(local) - names_here),
+    }  # fmt: skip
+    lines = [
+        f"{path} against the workspace's secrets (names only; values compared here):",
+        f"  only in {path}: {', '.join(answer['only_here']) or '-'}"
+        + (f"  (amsyos secret import {args.file} --only NAME)" if answer["only_here"] else ""),
+        f"  only in the workspace: {', '.join(answer['only_in_workspace']) or '-'}",
+        f"  the same: {', '.join(same) or '-'}",
+        f"  different: {', '.join(differ) or '-'}",
+    ]
+    if answer["not_names"]:
+        lines.append(f"  not a secret's name: {', '.join(answer['not_names'])}")
+    out.emit(answer, *lines)
+    return 0
+
+
+# ---------------------------------------------------------------- running a command
 async def cmd_secret(args: argparse.Namespace, out: Out) -> int:
     verb = args.secret_cmd
-    command = {"set": cmd_set, "ls": cmd_ls, "rm": cmd_rm}
+    command = {
+        "set": cmd_set, "ls": cmd_ls, "rm": cmd_rm, "import": cmd_import, "env": cmd_env,
+        "bind": cmd_bind, "diff": cmd_diff,
+    }  # fmt: skip
     return await command.get(verb, cmd_run)(args, out)
 
 
@@ -283,25 +540,44 @@ def _terminal() -> bool:
         return False
 
 
+def _sign_in_typed() -> dict[str, str]:
+    """A person at this terminal signs in: their name and password, or their key (a
+    manager's of the workspace or an admin's). Never shown, sent only to the page."""
+    login = input("Your AMSYOS sign-in name (Enter to type a key instead): ").strip()
+    if login:
+        password = getpass.getpass("Your password (not shown): ")
+        if not password:
+            raise CliError("INVALID_INPUT", "nothing typed: nothing was stored")
+        return {"login": login, "password": password}
+    key = getpass.getpass(
+        "Your AMSYOS key (a manager's of the workspace or an admin's; not shown): "
+    ).strip()
+    if not key:
+        raise CliError("INVALID_INPUT", "nothing typed: nothing was stored")
+    return {"key": key}
+
+
 async def _typed(link: str, name: str, out: Out) -> dict[str, Any]:
-    """A person at this terminal types the value and their key; both go to the page's own
+    """A person at this terminal types the value and signs in; both go to the page's own
     POST, never anywhere else. TODO(review): credentials."""
+    value = getpass.getpass(f"Value of {name} (not shown): ").strip()
+    if not value:
+        raise CliError("INVALID_INPUT", "nothing typed: nothing was stored")
+    return await _store(link, name, value, _sign_in_typed(), out)
+
+
+async def _store(link: str, name: str, value: str, who: dict[str, str], out: Out) -> dict[str, Any]:
+    """The value and the sign-in to the page's own POST. TODO(review): credentials."""
     import httpx  # noqa: PLC0415 - loaded only to call
 
     creds = credentials()
     if not link.startswith(creds.gateway + "/secret/"):
         raise CliError("BAD_ANSWER", "the link is not this Gateway's: nothing was sent")
-    value = getpass.getpass(f"Value of {name} (not shown): ").strip()
-    key = getpass.getpass(
-        "Your AMSYOS key (a manager's of the workspace or an admin's; not shown): "
-    ).strip()
-    if not value or not key:
-        raise CliError("INVALID_INPUT", "nothing typed: nothing was stored")
-    out.note("storing...")
+    out.note(f"storing {name}...")
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
             response = await http.post(
-                link, data={"key": key, "value": value}, headers={"Accept": "application/json"}
+                link, data={**who, "value": value}, headers={"Accept": "application/json"}
             )
     except httpx.HTTPError as exc:
         raise CliError("UNREACHABLE", f"cannot reach AMSYOS ({type(exc).__name__})") from None
@@ -390,7 +666,7 @@ async def cmd_run(args: argparse.Namespace, _out: Out) -> int:
     argv = [str(a) for a in seq(args.argv)]
     if argv[:1] == ["--"]:
         argv = argv[1:]
-    pairs = env_specs(list(args.env or []))
+    pairs = specs_or_bound(list(args.env or []))
     if not argv or not pairs:
         raise CliError("INVALID_INPUT", RUN_USAGE)
     names = list(dict.fromkeys(n for n, _ in pairs))
@@ -410,10 +686,16 @@ def add_parsers(add: Any, common: argparse.ArgumentParser) -> dict[str, argparse
         epilog="examples:\n  amsyos secret set STRIPE_KEY --about 'Stripe test key'\n"
         "  amsyos secret ls\n  amsyos secret run --env STRIPE_KEY -- python charge.py\n"
         "  amsyos secret run --env PROD_DB=DATABASE_URL -- ./migrate.sh\n"
-        "  amsyos bg start --env STRIPE_KEY -- python nightly.py\n  amsyos secret rm STRIPE_KEY",
+        "  amsyos bg start --env STRIPE_KEY -- python nightly.py\n  amsyos secret rm STRIPE_KEY\n"
+        "  amsyos secret import .env --bind   (a person, at their terminal)\n"
+        "  amsyos secret run -- npm start     (the bound secrets)\n"
+        "  amsyos secret env                  (.env.example: names only)\n"
+        "  amsyos secret diff .env",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )  # fmt: skip
-    verbs = p.add_subparsers(dest="secret_cmd", metavar="set|ls|rm|run", required=True)
+    verbs = p.add_subparsers(
+        dest="secret_cmd", metavar="set|ls|rm|run|import|env|bind|diff", required=True
+    )
     ps = verbs.add_parser(
         "set", parents=[common], help="a link where a person types the value",
         description="asks AMSYOS for a link (24 hours, once) where a person types the value and "
@@ -440,10 +722,43 @@ def add_parsers(add: Any, common: argparse.ArgumentParser) -> dict[str, argparse
     )  # fmt: skip
     pn.add_argument(
         "--env", action="append", metavar="NAME[=VAR]",
-        help="a secret, given as NAME or as VAR; repeat for more",
+        help="a secret, given as NAME or as VAR; repeat for more (none: the project's bound)",
     )  # fmt: skip
     pn.add_argument(  # not `command`: the top parser names the subcommand so (main.py)
         "argv", metavar="command", nargs=argparse.REMAINDER, help="-- then the command"
     )
+    pi = verbs.add_parser(
+        "import", parents=[common], help="a .env's NAME=value lines as secrets (a person, here)",
+        description="each NAME=value of the file stored as a secret of the workspace, sealed and "
+        "never printed; a person at a terminal signs in once (name and password, or key: a "
+        "manager's of the workspace or an admin's). An agent's shell is told to hand it over",
+    )  # fmt: skip
+    pi.add_argument("file", nargs="?", default=ENV_FILE, help="default .env")
+    pi.add_argument("--only", action="append", metavar="NAME", help="only these; repeat")
+    pi.add_argument("--bind", action="store_true", help="bind what was stored to this project")
+    pe = verbs.add_parser(
+        "env", parents=[common], help=".env.example (names); --plaintext: .env (a person)",
+        description="the bound secrets' names (else every set one) into .env.example; with "
+        "--plaintext, their values into .env (mode 600), only for a person at a terminal who "
+        "types yes: a file of values is what secret run avoids",
+    )  # fmt: skip
+    pe.add_argument("--env", action="append", metavar="NAME", help="these names; repeat")
+    pe.add_argument("--plaintext", action="store_true", help="the values too, in plain text")
+    pe.add_argument("--out", metavar="PATH", help="default .env.example, or .env")
+    pe.add_argument("--force", action="store_true", help="write over the file")
+    pb = verbs.add_parser(
+        "bind", parents=[common], help="the project's secrets: secret run and bg start load them",
+        description="NAME or NAME=VAR into .amsyos/secrets at the project's root (names only): "
+        "secret run and bg start without --env load them. No name: what is bound",
+    )  # fmt: skip
+    pb.add_argument("names", nargs="*", metavar="NAME[=VAR]")
+    pb.add_argument("--rm", action="store_true", help="unbind these")
+    pd = verbs.add_parser(
+        "diff", parents=[common], help="a .env against the workspace's secrets (names only)",
+        description="the names only in the file, only in the workspace, the same and different; "
+        "the values are compared here and never printed (each counts as a use)",
+    )  # fmt: skip
+    pd.add_argument("file", nargs="?", default=ENV_FILE, help="default .env")
     return {"secret": p, "secret set": ps, "secret ls": verbs.choices["ls"],
-            "secret rm": pr, "secret run": pn}  # fmt: skip
+            "secret rm": pr, "secret run": pn, "secret import": pi, "secret env": pe,
+            "secret bind": pb, "secret diff": pd}  # fmt: skip

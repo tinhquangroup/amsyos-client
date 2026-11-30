@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING, Any
 from amsyos_cli import detach
 from amsyos_cli.common import CliError, Out, config_dir, credentials, obj, seq, short
 from amsyos_cli.instance import instance_of
-from amsyos_cli.secret import env_specs, fetch, masked_pipe
+from amsyos_cli.secret import fetch, masked_pipe, specs_or_bound
 
 if TYPE_CHECKING:
     from amsyos_cli.api import Api
@@ -790,7 +790,8 @@ async def cmd_start(args: argparse.Namespace, out: Out) -> int:
         if args.kill_after_quiet
         else None
     )
-    secrets_env = env_specs(list(args.env or []))  # names only; the supervisor fetches values
+    # Names only (the project's bound ones without --env); the supervisor fetches values.
+    secrets_env = specs_or_bound(list(args.env or []))
     cwd = Path.cwd()
     out_path = str((cwd / args.out).resolve()) if args.out else None
     instance = instance_of()
