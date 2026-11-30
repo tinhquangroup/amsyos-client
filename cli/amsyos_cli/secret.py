@@ -534,16 +534,34 @@ async def _ask(service: str, params: dict[str, Any], out: Out) -> dict[str, Any]
 
 
 def _terminal() -> bool:
+    """A person at a console: on Windows the NUL device says it is a terminal too (an
+    agent's shell with stdin from /dev/null), so there the console itself must answer."""
     try:
-        return sys.stdin.isatty()
+        if not sys.stdin.isatty():
+            return False
     except (AttributeError, ValueError):
+        return False
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes  # noqa: PLC0415 - Windows only
+        import msvcrt  # noqa: PLC0415 - Windows only
+
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType,reportUnknownMemberType]
+        mode = ctypes.c_uint32()
+        kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType,reportUnknownMemberType]
+        return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)))  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+    except (OSError, ValueError, AttributeError):
         return False
 
 
 def _sign_in_typed() -> dict[str, str]:
     """A person at this terminal signs in: their name and password, or their key (a
     manager's of the workspace or an admin's). Never shown, sent only to the page."""
-    login = input("Your AMSYOS sign-in name (Enter to type a key instead): ").strip()
+    try:
+        login = input("Your AMSYOS sign-in name (Enter to type a key instead): ").strip()
+    except EOFError:
+        raise CliError("NO_TERMINAL", "nobody typed a sign-in: run it in a terminal") from None
     if login:
         password = getpass.getpass("Your password (not shown): ")
         if not password:

@@ -20,7 +20,7 @@ repository.
 
 The same command on Windows, macOS and Linux (it needs [uv](https://docs.astral.sh/uv/)):
 
-    uvx --from https://amsyos.cusmodel.com/cli/amsyos_cli-0.5.39-py3-none-any.whl amsyos install
+    uvx --from https://amsyos.cusmodel.com/cli/amsyos_cli-0.5.40-py3-none-any.whl amsyos install
 
 Then `amsyos login`, and later `amsyos self-update`. `/cli/latest.json` on the Gateway names
 the newest wheel with its sha256.
