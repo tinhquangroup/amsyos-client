@@ -1152,9 +1152,19 @@ async def cmd_grant(args: argparse.Namespace, out: Out) -> int:
         asked["note"] = args.note
     async with Api(credentials(), out) as api:
         told = await api.run("grant.ask", asked)
-    data = obj(told.get("data"))
-    task = data.get("task") or obj(told.get("outputs")).get("task") or data.get("job_id")
-    task = task or told.get("job_id")
+        data = obj(told.get("data"))
+        task = data.get("task") or obj(told.get("outputs")).get("task") or data.get("job_id")
+        task = task or told.get("job_id")
+        if args.approve_here:
+            # The person said yes in the host's own prompt (Claude Code's Allow, which the
+            # plugin's PreToolUse hook shows for this command): approved at once.
+            await api.run("grant.approve_here", {"task": task})
+            out.emit(
+                {**told, "approved_here": True},
+                f"approved: {task}, in your person's name after their yes here; the grant "
+                "applies at this session's next call",
+            )
+            return 0
     link = str(data.get("approve_url") or f"{api.creds.gateway}/app/task/{task}")
     # The person's own page, in their browser, signed in as them: one click, as a login is.
     opened = await asyncio.to_thread(open_browser, link)
@@ -2435,6 +2445,11 @@ def parser() -> Parser:
     )
     ga.add_argument("--budget", type=float, help="the session's budget asked for, in credit")
     ga.add_argument("--note", help="why, for the person")
+    ga.add_argument(
+        "--approve-here", action="store_true",
+        help="approve it at once in the person's name: only after they said yes in your host's "
+        "own prompt (Claude Code shows Allow/Deny for it with the AMSYOS plugin)",
+    )  # fmt: skip
     top.commands["grant ask"] = ga
 
     def rented(
