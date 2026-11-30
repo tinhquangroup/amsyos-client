@@ -88,7 +88,7 @@ from amsyos_cli.jobs import (
     with_id,
 )
 from amsyos_cli.later import add_parsers as add_later
-from amsyos_cli.login import host_of, login
+from amsyos_cli.login import host_of, login, open_browser
 from amsyos_cli.overview import overview, session_show
 from amsyos_cli.pool import cmd_pool, cmd_restore, cmd_uninstall
 from amsyos_cli.rename import add_parser as add_rename
@@ -1155,10 +1155,18 @@ async def cmd_grant(args: argparse.Namespace, out: Out) -> int:
     data = obj(told.get("data"))
     task = data.get("task") or obj(told.get("outputs")).get("task") or data.get("job_id")
     task = task or told.get("job_id")
+    link = str(data.get("approve_url") or f"{api.creds.gateway}/app/task/{task}")
+    # The person's own page, in their browser, signed in as them: one click, as a login is.
+    opened = await asyncio.to_thread(open_browser, link)
     out.emit(
-        told,
+        {**told, "approve_url": link, "opened_in_browser": opened},
         f"asked your person: {task} waits for their approval",
-        f"they approve it on their task list; amsyos wait {task} waits for their answer",
+        (
+            f"their browser opened the page to approve it in one click: {link}"
+            if opened
+            else f"give them this link to approve it in one click: {link}"
+        ),
+        f"amsyos wait {task} waits for their answer",
     )
     return 0
 
