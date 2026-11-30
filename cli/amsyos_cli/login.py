@@ -1,8 +1,11 @@
 """Device-code login (spec v3 §4.2, the shape of RFC 8628).
 
 1. `POST /oauth/device` gives a device code, a user code and the page to open.
-2. A person opens the page, types the code and their key, picks the workspace, the budget
-   and the hours, and approves.
+2. The page opens in the person's browser by itself (as Codex's and Claude Code's logins do;
+   not over SSH, nor without a display, nor with --no-browser or AMSYOS_NO_BROWSER: then the
+   link is printed to open anywhere). Signed in to AMSYOS on that browser, the person checks
+   the code and clicks Approve; otherwise they type their key once, which keeps the browser
+   signed in for the next login.
 3. The CLI polls the device grant on `POST /oauth/token`, or on `POST /oauth/device/token`
    where the Gateway serves it there, and keeps the token in the credentials file.
 
@@ -12,8 +15,10 @@ the user code and the page are shown, and the token goes only to the file, mode 
 
 from __future__ import annotations
 
+import os
 import sys
 import time
+import webbrowser
 from typing import Any
 
 import httpx
@@ -45,6 +50,7 @@ def login(
     budget: float | None = None,
     hours: float | None = None,
     host: str | None = None,
+    browser: bool = True,
 ) -> Credentials:
     found_host, found_version = host_of()
     form: dict[str, str] = {
@@ -83,15 +89,38 @@ def login(
         deadline = time.monotonic() + float(told.get("expires_in") or 600)
         page = str(told.get("verification_uri") or gateway + "/device")
         full = str(told.get("verification_uri_complete") or page)
+        code = told.get("user_code")
         # On stderr even with --json: the person must be sent to the page either way.
-        sys.stderr.write(
-            f"Open {full}\nand approve the code {told.get('user_code')} (it lasts 10 minutes).\n"
-        )
+        if browser and open_browser(full):
+            sys.stderr.write(
+                f"Your browser opened {full}\nCheck it shows the code {code}, then approve. "
+                "Waiting for you (10 minutes at most)...\n"
+            )
+        else:
+            sys.stderr.write(f"Open {full}\nand approve the code {code} (it lasts 10 minutes).\n")
         sys.stderr.flush()
         token = _poll(http, gateway, device_code, interval, deadline)
     creds = credentials_of(gateway, token)
     save_credentials(creds)
     return creds
+
+
+def open_browser(url: str) -> bool:
+    """Open the page in the person's browser, where there is one to open: never over SSH
+    (the browser would open on the wrong machine, or a text browser in this terminal), nor
+    on Linux without a display."""
+    if os.environ.get("AMSYOS_NO_BROWSER") or os.environ.get("SSH_CONNECTION"):
+        return False
+    if os.environ.get("SSH_TTY"):
+        return False
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        return False
+    try:
+        return bool(webbrowser.open(url, new=2))
+    except Exception:
+        return False
 
 
 def credentials_of(gateway: str, token: dict[str, Any]) -> Credentials:

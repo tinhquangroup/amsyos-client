@@ -79,7 +79,7 @@ pub fn check_gateway(raw: &str) -> Result<Url, String> {
     if !ok_scheme || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some()
         || url.query().is_some() || url.fragment().is_some()
     {
-        return Err(format!("--gateway {raw:?}: an https:// address such as https://103.77.173.205 (http:// only for this machine)"));
+        return Err(format!("--gateway {raw:?}: an https:// address such as https://amsyos.cusmodel.com (http:// only for this machine)"));
     }
     Ok(url)
 }

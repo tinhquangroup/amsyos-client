@@ -5,7 +5,7 @@ The page approved a device login before it made the file (a pre-approved device 
 gateway/start.py), and the file carries that device code in one machine block at its end:
 
     <!-- amsyos-setup v1
-    gateway: https://103.77.173.205
+    gateway: https://amsyos.cusmodel.com
     client_id: amsyos-cli
     code: <device_code>
     expires: <ISO 8601 UTC, when the code can no longer be redeemed>

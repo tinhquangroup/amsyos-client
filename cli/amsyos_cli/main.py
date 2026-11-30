@@ -124,6 +124,7 @@ async def cmd_login(args: argparse.Namespace, out: Out) -> int:
         budget=args.budget,
         hours=args.hours,
         host=args.host,
+        browser=not args.no_browser,
     )
     async with Api(creds, out) as api:
         shown = await session_show(api)
@@ -1940,14 +1941,23 @@ def parser() -> Parser:
         top.commands[name] = p
         return p
 
-    p = add("login", cmd_login, "log in by device code: a person approves it on the page shown")
+    p = add(
+        "login", cmd_login,
+        "log in: the browser opens AMSYOS's page, the person approves there (one click when "
+        "signed in on it)",
+    )  # fmt: skip
     p.add_argument(
-        "--gateway", help="the Gateway's URL (default AMSYOS_GATEWAY or https://103.77.173.205)"
+        "--gateway",
+        help="the Gateway's URL (default AMSYOS_GATEWAY or https://amsyos.cusmodel.com)",
     )
     p.add_argument("--workspace", help="the workspace to offer first on the page")
     p.add_argument("--budget", type=float, help="the credit to offer first (default 1)")
     p.add_argument("--hours", type=float, help="the hours to offer first (default and at most 12)")
     p.add_argument("--host", help="the host's name shown to the person (found by itself)")
+    p.add_argument(
+        "--no-browser", action="store_true",
+        help="print the link only, to open in a browser elsewhere (as over SSH)",
+    )  # fmt: skip
     p = add(
         "setup", cmd_setup,
         "log in with the setup file (config-amsyos.md) a person downloaded at <gateway>/start",
@@ -1961,7 +1971,7 @@ def parser() -> Parser:
     p.add_argument(
         "--gateway",
         help="with --code: the Gateway's URL (default AMSYOS_GATEWAY, the one logged in at, "
-        "else https://103.77.173.205)",
+        "else https://amsyos.cusmodel.com)",
     )
     add("logout", cmd_logout, "end the session and forget its token")
     add_feedback(add)

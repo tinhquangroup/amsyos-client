@@ -15,7 +15,7 @@ from typing import Any, cast
 
 from amsyos_cli.shell import cli_hint, with_cli_hints
 
-DEFAULT_GATEWAY = "https://103.77.173.205"
+DEFAULT_GATEWAY = "https://amsyos.cusmodel.com"
 MCP_PATH = "/mcp"
 
 
