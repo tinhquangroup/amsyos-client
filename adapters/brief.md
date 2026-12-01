@@ -7,9 +7,10 @@ services and those offered to it, and this project's memory: `amsyos` (`--help`,
   install`, then a new terminal. On CLI_TOO_OLD or "update: <v> available": `amsyos self-update`
   (refused by your host? the person runs it), then retry. Not logged in: `amsyos setup <file>`
   ({{GATEWAY}}/start), else `amsyos login`. First `amsyos whoami`: who, where, credit, what to try.
-- Project memory: `amsyos sync` prints its brief (services, last deploy and check, warnings, what
-  failed and what fixed it, lessons) into the host's file; `amsyos why <topic>`: the facts behind it.
-  Past a blocker of yours: `amsyos run note.post topic=lesson/<area> text="symptom; cause; fix; job"`.
+- Each request of your person: first `amsyos goal "<what you are after, your words>"`: what worked
+  before for goals alike (cheapest first), what to avoid; at its end `amsyos goal done worked|failed`.
+- Project memory: `amsyos sync` prints its brief into the host's file; `amsyos why <topic>`: the facts;
+  `amsyos trace <j_…|ep_…>`: what happened, in order. Past a blocker: `amsyos run note.post topic=lesson/<area> text="symptom; cause; fix; job"`.
 - Find a service: `amsyos discover "<words>"` (any language; English works best; none: where to
   start; `--need need.json`: plans with a quote): AMSYOS's platform services, your organisation's
   own and those offered to it. `amsyos describe <service>`: its inputs, examples, a `run` line.
@@ -26,8 +27,7 @@ services and those offered to it, and this project's memory: `amsyos` (`--help`,
   <version>`; `contract <gp_...|service|need>`: what a build must meet; `pool`: runs, cost, disk; `compare <id>`:
   two versions measured; `uninstall <id|family.*> [--yes]`, `restore`; `node list|show|rent [--hours h] [--gpu
   none]|extend|close|exec <node> "<cmd>"|--script x.ps1`. Patch: `result <job> --apply`, `git apply --3way`.
-- A service's name: `area.action` or `area.group.action` (blender.render), never the org, a version or a model.
-- A structured input is one JSON input with a schema: `amsyos schema <input> --from-model f.py:Model|--from-example`.
+- Names `area.action` (blender.render): never the org, a version or a model. A JSON input with a schema: `amsyos schema <input> --from-model f.py:Model|--from-example`.
 - Beside others: read `around:` lines before you act on shared things; `amsyos around`, `status
   "<doing>"`, `note.post|list`, `lease.take what=<x>`|`release`, `watch --note|--free|--handover`. Need
   another machine or organisation: `amsyos ask <t_x|w_x> "<what>"`; answer: `amsyos reply <rq_…> "<text>"`.

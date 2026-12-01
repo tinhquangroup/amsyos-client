@@ -66,6 +66,7 @@ from amsyos_cli.files import (
     upload,
 )
 from amsyos_cli.gitrepo import add_parsers as add_git
+from amsyos_cli.goal import add_parsers as add_goal
 from amsyos_cli.jobs import (
     check_lines,
     ended_well,
@@ -2208,6 +2209,7 @@ def parser() -> Parser:
     add_git(add, common)  # spec v3 §18: amsyos repo …, amsyos git-credential
     top.commands.update(add_bg(add, common))  # watched background tasks (2026-11-25)
     top.commands.update(add_later(add, common))  # checks set for later (2026-11-25)
+    top.commands.update(add_goal(add))  # episodes and chains, spec v3 §19 (2026-12-01)
     top.commands.update(add_secret(add, common))  # secrets kept out of the context (2026-11-25)
     top.commands.update(add_ask(add, common))  # requests across organisations (2026-11-25)
     top.commands.update(add_split(add, common))  # one job as many chunks (2026-11-26)
