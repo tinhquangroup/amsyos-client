@@ -131,6 +131,7 @@ pub fn ask(paths: &[PathBuf], ask: Ask, node_dir: &Path, jobs_root: &Path) -> Re
             as_node: false,
             serve_state: None,
             given: Default::default(),
+            secrets: Vec::new(),
         };
         let (code, out, err) = run_once(&launch, 90)?;
         if !out.lines().any(|l| l.trim() == DONE) {

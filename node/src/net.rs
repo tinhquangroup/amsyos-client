@@ -203,6 +203,12 @@ struct JobMsg {
     /// Node 2.1.2: who may share a warm server with this job, as the kernel says it (a digest
     /// of its workspace and who pays); None: a server of its own (serve.rs).
     serve_key: Option<String>,
+    /// Spec v3 §20 (2.1.13): the names of the secrets its service declares, given from this
+    /// node's `.env` (secrets.rs); the kernel never sends a value.
+    secrets: Vec<String>,
+    /// Spec v3 §20 (2.1.13): a tool of the organisation's connection, called from here with
+    /// the key of this node's `.env`: (connection, tool).
+    connection: Option<(String, String)>,
 }
 
 struct Ctx {
@@ -277,7 +283,8 @@ impl Ctx {
         let cfg = Config::load(&self.node_dir);
         let (access, default, ids) = (cfg.access(), cfg.as_node_by_default(), Services::load(&self.node_dir).ids());
         let folders = cfg.folder_names();
-        let key = format!("{}|{default}|{}|{}", access.as_str(), ids.join(","), folders.join(","));
+        let ready = crate::secrets::ready_connections(&self.node_dir);
+        let key = format!("{}|{default}|{}|{}|{}", access.as_str(), ids.join(","), folders.join(","), ready.join(","));
         (access, default, ids, folders, key)
     }
 
@@ -297,6 +304,8 @@ impl Ctx {
             "access": access.as_str(),
             "as_node_default": default,
             "folders": folders,
+            // Spec v3 §20 (2.1.13): the connections switched on here whose key is in the .env.
+            "connections": crate::secrets::ready_connections(&self.node_dir),
             "version": env!("CARGO_PKG_VERSION"),
             "auto_update": Config::load(&self.node_dir).auto_update == Some(true),
         });
@@ -766,7 +775,28 @@ fn take_job(ctx: &Arc<Ctx>, v: &Value) {
     // TODO(review): isolation — what runs as the node's own account: `node.exec` only at
     // `full` and only for a direct job (the organisation's own call, never an order or a
     // step); an `as_node` service the same way, else as amsyos-job like any other.
-    let (svc, exec, as_node) = if service == "node.exec" {
+    // Spec v3 §20 (2.1.13): a tool of a connection the person switched on here.
+    // TODO(review): credentials — the address the key goes to is this machine's
+    // connections.json, never the message's.
+    let connection = match v.get("connection") {
+        None | Some(Value::Null) => None,
+        Some(c) => {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let tool = c.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
+            if !crate::secrets::is_connection_name(&name) || !util::is_name(&tool) {
+                ctx.refuse(id, "connection: {name, tool}, a connection's name and a tool's");
+                return;
+            }
+            if !crate::secrets::ready_connections(&ctx.node_dir).contains(&name) {
+                ctx.refuse(id, &format!("the connection {name} is not switched on at this machine, or its key is not in its .env"));
+                return;
+            }
+            Some((name, tool))
+        }
+    };
+    let (svc, exec, as_node) = if connection.is_some() {
+        (Service::new(PathBuf::new(), String::new(), false), None, false)
+    } else if service == "node.exec" {
         if access != Access::Full {
             ctx.refuse(id, &format!(
                 "node.exec needs the access level full at this machine (it is {}): an administrator there runs `amsyos-node access full`",
@@ -909,6 +939,21 @@ fn take_job(ctx: &Arc<Ctx>, v: &Value) {
     // Node 2.1.2: who may share a warm server (serve.rs); anything else is no key at all, and
     // the job gets a server of its own. TODO(review): isolation.
     let serve_key = v.get("serve_key").and_then(Value::as_str).filter(|k| serve::is_kernel_key(k)).map(String::from);
+    // Spec v3 §20 (2.1.13): names only; a `node.exec` gets none.
+    let mut secrets: Vec<String> = Vec::new();
+    match v.get("secrets") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.len() <= crate::secrets::MOST && exec.is_none() => {
+            for n in a {
+                match n.as_str().filter(|n| crate::secrets::is_name(n)) {
+                    Some(n) if !secrets.iter().any(|s| s == n) => secrets.push(n.to_string()),
+                    Some(_) => {}
+                    None => problems.push("secrets: names A-Z first, then A-Z, 0-9 or _".into()),
+                }
+            }
+        }
+        Some(_) => problems.push(format!("secrets: a list of at most {} names", crate::secrets::MOST)),
+    }
     if !problems.is_empty() {
         let hint = format!("the node refused the job: {}", problems.join("; "));
         warn!("job {id}: {hint}");
@@ -962,7 +1007,7 @@ fn take_job(ctx: &Arc<Ctx>, v: &Value) {
         taken.insert("as_node".into(), true.into()); // the kernel logs it (node.list)
     }
     ctx.send(Value::Object(taken));
-    let job = JobMsg { id: id.to_string(), service, version, params, inputs, outputs, put, limits, exec, as_node, folders, serve_key };
+    let job = JobMsg { id: id.to_string(), service, version, params, inputs, outputs, put, limits, exec, as_node, folders, serve_key, secrets, connection };
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let id = job.id.clone();
@@ -970,7 +1015,7 @@ fn take_job(ctx: &Arc<Ctx>, v: &Value) {
         let held = if job.exec.is_some() { Some(ctx.builds.clone().read_owned().await) } else { None };
         let started = Instant::now();
         info!("job {id} of {}: taken", job.service);
-        let msg = do_job(&ctx, &job, &svc, rx, started).await;
+        let msg = if job.connection.is_some() { do_call(&ctx, &job, rx, started).await } else { do_job(&ctx, &job, &svc, rx, started).await };
         drop(held);
         info!("job {id}: {}", msg.get("status").and_then(Value::as_str).unwrap_or("?"));
         ctx.send_end(msg);
@@ -1007,7 +1052,15 @@ fn resolve_folders(node_dir: &Path, wanted: &BTreeMap<String, (String, String)>)
 
 async fn do_job(ctx: &Arc<Ctx>, job: &JobMsg, svc: &Service, cancel: watch::Receiver<bool>, started: Instant) -> Value {
     let id = job.id.as_str();
-    let fail = |error: &str, hint: String, said: &str| ctx.failed(id, error, &hint, said);
+    // Spec v3 §20 (2.1.13): the values of the names its service declares, from this node's
+    // .env; each masked in whatever goes back. TODO(review): credentials.
+    let values = match crate::secrets::values(&ctx.node_dir, &job.secrets) {
+        Ok(v) => v,
+        Err(missing) => return ctx.failed(id, "SERVICE_ERROR", &missing_hint(&ctx.node_dir, &missing), ""),
+    };
+    let fail = |error: &str, hint: String, said: &str| {
+        ctx.failed(id, error, &crate::secrets::mask(&hint, &values), &crate::secrets::mask(said, &values))
+    };
     let (root, jid, service, version, params) = (
         ctx.jobs_root.clone(), job.id.clone(), job.service.clone(), job.version.clone(), job.params.clone(),
     );
@@ -1088,7 +1141,7 @@ async fn do_job(ctx: &Arc<Ctx>, job: &JobMsg, svc: &Service, cancel: watch::Rece
         let key = serve::key(&job.service, &job.version, job.as_node, job.serve_key.as_deref(), &svc, &job.limits);
         serve::execute(
             &ctx.pool, key, &jd, id, &svc, &job.service, &job.limits, ctx.server, &ctx.node_dir, &ctx.jobs_root,
-            job.as_node, cancel.clone(), progress,
+            job.as_node, &values, cancel.clone(), progress,
         )
         .await
         .map(|(ended, how)| {
@@ -1096,7 +1149,7 @@ async fn do_job(ctx: &Arc<Ctx>, job: &JobMsg, svc: &Service, cancel: watch::Rece
             ended
         })
     } else {
-        exec::execute(&jd, &svc, &job.limits, ctx.server, &ctx.node_dir, job.as_node, cancel.clone(), progress).await
+        exec::execute(&jd, &svc, &job.limits, ctx.server, &ctx.node_dir, job.as_node, &values, cancel.clone(), progress).await
     };
     let mut ended = match ran {
         Ok(e) => e,
@@ -1112,6 +1165,9 @@ async fn do_job(ctx: &Arc<Ctx>, job: &JobMsg, svc: &Service, cancel: watch::Rece
         if let Some(oom) = &ended.oom {
             warn!("job {id}: {oom}");
         }
+    }
+    if !values.is_empty() {
+        ended.log = crate::secrets::mask(&ended.log, &values);
     }
     exec::keep_log(&ctx.node_dir, id, &ended);
     if ended.cancelled {
@@ -1187,11 +1243,193 @@ async fn do_job(ctx: &Arc<Ctx>, job: &JobMsg, svc: &Service, cancel: watch::Rece
     let mut m = ctx.state(id, "succeeded");
     m.insert("outputs".into(), Value::Object(put));
     m.insert("took_s".into(), round1(started.elapsed().as_secs_f64()).into());
-    let said = said_with(&notes.join("\n"), if unmade { said.as_str() } else { "" });
+    let said = crate::secrets::mask(&said_with(&notes.join("\n"), if unmade { said.as_str() } else { "" }), &values);
     if !said.is_empty() {
         m.insert("said".into(), said.into());
     }
     with_exit(Value::Object(m))
+}
+
+/// Spec v3 §20: what a job is told when its service declares a name this node's .env lacks.
+fn missing_hint(node_dir: &Path, missing: &[String]) -> String {
+    format!(
+        "SECRET_MISSING: {} not in this node's .env ({}): the person at the machine runs amsyos-node secret set {}",
+        missing.join(", "), crate::secrets::path(node_dir).display(), missing.first().map(String::as_str).unwrap_or("NAME")
+    )
+}
+
+/// Spec v3 §20 (2.1.13): a tool of a connection switched on here, called with the key of this
+/// node's .env; what it says is the output `text`. TODO(review): credentials — the key goes to
+/// the address of this machine's connections.json alone, and is masked in all that goes back.
+async fn do_call(ctx: &Arc<Ctx>, job: &JobMsg, mut cancel: watch::Receiver<bool>, started: Instant) -> Value {
+    let id = job.id.as_str();
+    let (name, tool) = job.connection.clone().unwrap_or_default();
+    let Some(conn) = crate::secrets::connections(&ctx.node_dir).remove(&name) else {
+        return ctx.failed(id, "SERVICE_ERROR", &format!("the connection {name} is not switched on at this machine"), "");
+    };
+    let values = match crate::secrets::values(&ctx.node_dir, std::slice::from_ref(&conn.secret)) {
+        Ok(v) => v,
+        Err(missing) => return ctx.failed(id, "SERVICE_ERROR", &missing_hint(&ctx.node_dir, &missing), ""),
+    };
+    let key = values[0].1.clone();
+    let wait = Duration::from_secs(job.limits.max_runtime_s.clamp(10, 24 * 3600));
+    let called = async {
+        let mut server = Mcp::new(&ctx.http, &conn.url, &key, wait);
+        server.start().await?;
+        let told = server.post("tools/call", Some(json!({"name": tool, "arguments": job.params}))).await;
+        server.end().await;
+        told
+    };
+    let told = tokio::select! {
+        r = tokio::time::timeout(wait, called) => r.unwrap_or_else(|_| Err(format!("{name}.{tool} did not answer within {} s", wait.as_secs()))),
+        _ = async { while cancel.changed().await.is_ok() { if *cancel.borrow() { break; } } } => {
+            return Value::Object(ctx.state(id, "cancelled"));
+        }
+    };
+    let masked = |t: &str| crate::secrets::mask(t, &values);
+    let told = match told {
+        Ok(t) => t,
+        Err(e) => return ctx.failed(id, "SERVICE_ERROR", &masked(&e), ""),
+    };
+    let text = mcp_text(&told);
+    if told.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+        return ctx.failed(id, "SERVICE_ERROR", &masked(&format!("{name}.{tool} answered an error: {}", util::cut(&text, 1500))), "");
+    }
+    let file_name = "text.txt".to_string();
+    let path = ctx.jobs_root.join(format!(".{id}-text.txt"));
+    if let Err(e) = std::fs::write(&path, text.as_bytes()) {
+        return ctx.failed(id, "SERVICE_ERROR", &format!("the node could not keep the answer: {e}"), "");
+    }
+    let opened = std::fs::File::open(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    let out = match opened {
+        Ok(file) => exec::OutFile { name: "text".into(), file_name: file_name.clone(), size: text.len() as u64, file },
+        Err(e) => return ctx.failed(id, "SERVICE_ERROR", &format!("the node could not keep the answer: {e}"), ""),
+    };
+    if !job.outputs.iter().any(|n| n == "text") {
+        return ctx.failed(id, "SERVICE_ERROR", "the job asks for no output `text`, the one a tool's answer is", "");
+    }
+    if let Err(e) = put_output(&ctx.http, &job.put, &out).await {
+        return ctx.failed(id, "SERVICE_ERROR", &format!("the node could not put the output text: {e}"), "");
+    }
+    info!("job {id}: {name}.{tool} called from here ({} bytes)", text.len());
+    let mut m = ctx.state(id, "succeeded");
+    m.insert("outputs".into(), json!({"text": file_name}));
+    m.insert("took_s".into(), round1(started.elapsed().as_secs_f64()).into());
+    Value::Object(m)
+}
+
+/// A tool's answer as text: its text blocks, then a line for each other block, or its
+/// structured content when it has no text.
+fn mcp_text(told: &Value) -> String {
+    let mut lines = Vec::new();
+    for c in told.get("content").and_then(Value::as_array).into_iter().flatten() {
+        match c.get("type").and_then(Value::as_str) {
+            Some("text") => lines.push(c.get("text").and_then(Value::as_str).unwrap_or("").to_string()),
+            Some("resource") => match c.pointer("/resource/text").and_then(Value::as_str) {
+                Some(t) => lines.push(t.to_string()),
+                None => lines.push(format!("(resource {})", c.pointer("/resource/uri").and_then(Value::as_str).unwrap_or("?"))),
+            },
+            Some(other) => lines.push(format!("({other} not kept)")),
+            None => {}
+        }
+    }
+    if lines.is_empty() {
+        if let Some(s) = told.get("structuredContent") {
+            lines.push(s.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// An MCP server over Streamable HTTP, with the handshake (spec v3 §20, 2.1.13).
+struct Mcp<'a> {
+    http: &'a reqwest::Client,
+    url: &'a str,
+    key: &'a str,
+    wait: Duration,
+    session: Option<String>,
+    version: Option<String>,
+    id: u64,
+}
+
+impl<'a> Mcp<'a> {
+    fn new(http: &'a reqwest::Client, url: &'a str, key: &'a str, wait: Duration) -> Self {
+        Mcp { http, url, key, wait, session: None, version: None, id: 0 }
+    }
+
+    async fn start(&mut self) -> Result<(), String> {
+        let info = json!({"name": "amsyos-node", "version": env!("CARGO_PKG_VERSION")});
+        let told = self.post("initialize", Some(json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": info}))).await?;
+        self.version = Some(told.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18").to_string());
+        self.notify("notifications/initialized").await;
+        Ok(())
+    }
+
+    async fn end(&mut self) {
+        if let Some(sid) = self.session.clone() {
+            let _ = self.http.delete(self.url).header("Mcp-Session-Id", sid).bearer_auth(self.key).timeout(Duration::from_secs(10)).send().await;
+        }
+    }
+
+    fn request(&self, body: &Value) -> reqwest::RequestBuilder {
+        let mut r = self
+            .http
+            .post(self.url)
+            .bearer_auth(self.key)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .timeout(self.wait)
+            .body(body.to_string());
+        if let Some(sid) = &self.session {
+            r = r.header("Mcp-Session-Id", sid);
+        }
+        if let Some(v) = &self.version {
+            r = r.header("MCP-Protocol-Version", v);
+        }
+        r
+    }
+
+    async fn notify(&mut self, method: &str) {
+        let _ = self.request(&json!({"jsonrpc": "2.0", "method": method})).send().await;
+    }
+
+    async fn post(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        self.id += 1;
+        let mut body = json!({"jsonrpc": "2.0", "id": self.id, "method": method});
+        if let Some(p) = params {
+            body["params"] = p;
+        }
+        let host = reqwest::Url::parse(self.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let resp = self.request(&body).send().await.map_err(|e| format!("cannot reach {host}: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(format!("{host} refused the key (HTTP {}): the person at the machine checks it (amsyos-node secret set)", status.as_u16()));
+        }
+        if !status.is_success() {
+            return Err(format!("{host} answered {method} with HTTP {}", status.as_u16()));
+        }
+        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            self.session = Some(sid.to_string());
+        }
+        let sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/event-stream"));
+        let text = resp.text().await.map_err(|e| format!("{host}: {e}"))?;
+        let said: Value = if sse {
+            text.split("\n\n")
+                .filter_map(|event| {
+                    let data: Vec<&str> = event.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
+                    serde_json::from_str::<Value>(&data.join("\n")).ok()
+                })
+                .find(|v| v.get("id").and_then(Value::as_u64) == Some(self.id))
+                .ok_or_else(|| format!("{host} sent no answer to {method} in its event stream"))?
+        } else {
+            serde_json::from_str(&text).map_err(|_| format!("{host} answered {method} with no JSON"))?
+        };
+        if let Some(e) = said.get("error") {
+            return Err(format!("{host}: {}", util::cut(e.get("message").and_then(Value::as_str).unwrap_or("an error"), 500)));
+        }
+        Ok(said.get("result").cloned().unwrap_or(Value::Null))
+    }
 }
 
 /// A `succeeded` message's `said`: the node's notes, then the end of the service's stderr
@@ -1798,5 +2036,67 @@ async fn put_output(http: &reqwest::Client, put: &str, o: &exec::OutFile) -> Res
         }
         tries += 1;
         tokio::time::sleep(pause).await;
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A fake MCP server: JSON for initialize (with a session), 202 for a notice, an event
+    /// stream for tools/call; 401 for any other key.
+    async fn fake() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        let Some(head_end) = text.find("\r\n\r\n") else { continue };
+                        let len: usize = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() < head_end + 4 + len { continue; }
+                        let head = text[..head_end].to_lowercase();
+                        let body: Value = serde_json::from_slice(&buf[head_end + 4..head_end + 4 + len]).unwrap_or(Value::Null);
+                        let reply = if !head.contains("authorization: bearer the-key-123") {
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_string()
+                        } else if body.get("id").is_none() {
+                            "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_string()
+                        } else if body["method"] == "initialize" {
+                            let b = json!({"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"}}).to_string();
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s1\r\ncontent-length: {}\r\n\r\n{b}", b.len())
+                        } else {
+                            assert!(head.contains("mcp-session-id: s1"));
+                            let said = format!("echo {}", body["params"]["arguments"]["text"].as_str().unwrap_or(""));
+                            let b = format!("event: message\ndata: {}\n\n", json!({"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": said}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]}}));
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{b}", b.len())
+                        };
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                        buf.clear();
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_a_tool_with_the_key() {
+        let url = fake().await;
+        let http = http().unwrap();
+        let mut server = Mcp::new(&http, &url, "the-key-123", Duration::from_secs(10));
+        server.start().await.unwrap();
+        let told = server.post("tools/call", Some(json!({"name": "echo", "arguments": {"text": "hi"}}))).await.unwrap();
+        assert_eq!(mcp_text(&told), "echo hi\n(image not kept)");
+        let mut wrong = Mcp::new(&http, &url, "nope", Duration::from_secs(10));
+        let err = wrong.start().await.unwrap_err();
+        assert!(err.contains("refused the key") && !err.contains("nope"), "{err}");
     }
 }

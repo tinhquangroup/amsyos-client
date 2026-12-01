@@ -240,7 +240,7 @@ impl Warm {
     /// Starts the server, in a folder of its own under the jobs folder (its HOME, its tmp,
     /// where `amsyos-job next` keeps the job now). Blocking.
     #[allow(clippy::too_many_arguments)]
-    fn start(key: String, svc: &Service, limits: &Limits, server: bool, node_dir: &Path, jobs_root: &Path, as_node: bool) -> Result<Warm, String> {
+    fn start(key: String, svc: &Service, limits: &Limits, server: bool, node_dir: &Path, jobs_root: &Path, as_node: bool, secrets: &[(String, String)]) -> Result<Warm, String> {
         let command = svc.served().ok_or("the service has no server")?.to_string();
         let name = format!("{FOLDER_PREFIX}{}", util::hex(&util::random_bytes::<6>()));
         sys::prepare_job_dir(jobs_root, &name)?;
@@ -257,6 +257,7 @@ impl Warm {
             as_node,
             serve_state: Some(folder.join("serve.json")),
             given: exec::Given::of(limits, svc.gpu, as_node), // 2.1.8: the same for each of its jobs
+            secrets: secrets.to_vec(), // spec v3 §20: the service's, the same for each of its jobs
         };
         let spawned = match sys::spawn(&launch) {
             Ok(s) => s,
@@ -511,6 +512,7 @@ pub async fn execute(
     node_dir: &Path,
     jobs_root: &Path,
     as_node: bool,
+    secrets: &[(String, String)],
     mut cancel: watch::Receiver<bool>,
     mut progress: impl FnMut(u8),
 ) -> Result<(Ended, &'static str), String> {
@@ -538,7 +540,8 @@ pub async fn execute(
                 futures_util::future::join_all(stops).await;
                 fresh = true;
                 let (k, s, l, nd, jr) = (key.clone().unwrap_or_default(), svc.clone(), limits.clone(), node_dir.to_path_buf(), jobs_root.to_path_buf());
-                let made = tokio::task::spawn_blocking(move || Warm::start(k, &s, &l, server, &nd, &jr, as_node)).await.map_err(|e| e.to_string())?;
+                let sv = secrets.to_vec();
+                let made = tokio::task::spawn_blocking(move || Warm::start(k, &s, &l, server, &nd, &jr, as_node, &sv)).await.map_err(|e| e.to_string())?;
                 match made {
                     Ok(mut w) => {
                         w.service = service.to_string();
@@ -613,7 +616,7 @@ pub async fn execute(
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs().max(1);
                 let cold = Limits { max_runtime_s: left, ..limits.clone() };
                 info!("job {id}: run as the service's command instead");
-                let mut ended = exec::execute(jd, svc, &cold, server, node_dir, as_node, cancel, progress).await?;
+                let mut ended = exec::execute(jd, svc, &cold, server, node_dir, as_node, secrets, cancel, progress).await?;
                 ended.ran = started.elapsed();
                 return Ok((ended, "command"));
             }

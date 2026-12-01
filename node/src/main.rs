@@ -19,6 +19,7 @@ mod machine;
 mod mem;
 mod net;
 mod pymod;
+mod secrets;
 mod serve;
 mod update;
 mod util;
@@ -86,8 +87,21 @@ AMSYOS Node 2.1.9: this computer runs its organisation's services. Nothing dials
   amsyos-node disallow <name>
   amsyos-node allowed           the folders allowed here
   amsyos-node services          what is switched on, and the software found here
+  amsyos-node secret set <NAME>
+        one of the organisation's keys into this node's .env (its folder; private to this
+        account), typed here (not shown) or piped in. AMSYOS keeps no value: a job gets only
+        the names its service declares (`secrets:` in its card), masked in what is sent back
+  amsyos-node secret rm <NAME>
+  amsyos-node secrets           the names in this node's .env (never a value) and its path
+  amsyos-node connection add <name> <url> --secret <NAME>
+        let the organisation call its MCP server <name> from this machine, with the key NAME
+        of this .env (Authorization: Bearer). The address is set here, never from afar; the
+        organisation's connection of that name then runs here (missions, rules, orders too)
+  amsyos-node connection rm <name>
+  amsyos-node connections       the connections switched on here, and whether each key is there
   amsyos-node try <service id> [--params '<json>'] [--input <name>=<file>]…
                    [--folder <input>=<name>/<path>]… [--timeout <s>] [--limits '<json>']
+                   [--secret <NAME>]…
         run a switched-on service once, here, as a job; the job's folder is kept
   amsyos-node run [--allow-elevated]
         go online: take jobs until stopped (Ctrl+C)
@@ -185,6 +199,10 @@ fn main() {
         Some("allow") => allow(rest),
         Some("disallow") => disallow_folder(rest),
         Some("allowed") => allowed(),
+        Some("secret") => secret_cmd(rest),
+        Some("secrets") => secrets_list(),
+        Some("connection") => connection_cmd(rest),
+        Some("connections") => connections_list(),
         Some("try") => try_service(rest),
         Some("profiles") => profiles(),
         Some("profile") => profile(rest),
@@ -771,6 +789,115 @@ fn folders_target() -> Result<(PathBuf, Option<(u32, u32)>), String> {
     Ok((dir, owner))
 }
 
+/// `secret set|rm <NAME>` (spec v3 §20): at the machine only, by the person whose account the
+/// node runs as. TODO(review): credentials — the value is typed or piped here, written to the
+/// node's own folder, never printed nor sent.
+fn secret_cmd(args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &[], &[])?;
+    let (dir, owner) = folders_target()?;
+    match a.pos.as_slice() {
+        [verb, name] if verb == "set" => {
+            if !secrets::is_name(name) {
+                return Err(format!("{name:?}: a name is A-Z first, then A-Z, 0-9 or _ (2 to 64), e.g. CRM_TOKEN"));
+            }
+            let value = read_hidden(&format!("The value of {name} (not shown): "))?;
+            let file = secrets::set(&dir, name, value.trim_end_matches(['\r', '\n']))?;
+            sys::give_back(&file, owner);
+            println!("{name} is in {} (only this account reads it). A job gets it when its service declares it.", file.display());
+            Ok(0)
+        }
+        [verb, name] if verb == "rm" => {
+            let gone = secrets::remove(&dir, name)?;
+            println!("{}", if gone { format!("{name} removed from {}", secrets::path(&dir).display()) } else { format!("{name} is not in {}", secrets::path(&dir).display()) });
+            Ok(0)
+        }
+        _ => Err(usage_of("secret")),
+    }
+}
+
+fn secrets_list() -> Result<i32, String> {
+    let (dir, _) = folders_target()?;
+    let names: Vec<String> = secrets::load(&dir).into_keys().collect();
+    println!("{}: {}", secrets::path(&dir).display(), if names.is_empty() { "no secret yet (amsyos-node secret set NAME)".to_string() } else { names.join(", ") });
+    Ok(0)
+}
+
+/// `connection add <name> <url> --secret <NAME>` / `rm <name>` (spec v3 §20). TODO(review):
+/// credentials — the address the key goes to is the person's, set here; AMSYOS only names the
+/// connection and the tool.
+fn connection_cmd(args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &["--secret"], &[])?;
+    let (dir, owner) = folders_target()?;
+    let mut all = secrets::connections(&dir);
+    match a.pos.as_slice() {
+        [verb, name, url] if verb == "add" => {
+            let key = a.one("--secret").unwrap_or("").to_string();
+            let mut problems = Vec::new();
+            if !secrets::is_connection_name(name) {
+                problems.push("<name>: the connection's name in AMSYOS: a-z first, then a-z, 0-9 or _ (at most 32)".to_string());
+            }
+            if let Err(e) = secrets::url_ok(url) {
+                problems.push(e);
+            }
+            if !secrets::is_name(&key) {
+                problems.push("--secret <NAME>: the key's name in this node's .env".to_string());
+            }
+            if !problems.is_empty() {
+                return Err(problems.join("\n"));
+            }
+            all.insert(name.clone(), secrets::Connection { url: url.clone(), secret: key.clone() });
+            secrets::save_connections(&dir, &all)?;
+            sys::give_back(&dir.join(secrets::CONNECTIONS_FILE), owner);
+            let there = secrets::load(&dir).contains_key(&key);
+            println!("{name}: {url}, its key {key} from {}{}", secrets::path(&dir).display(),
+                     if there { "" } else { " (not there yet: amsyos-node secret set KEY)" });
+            println!("The running node says it at its next beat; the organisation's connection {name} then runs here.");
+            Ok(0)
+        }
+        [verb, name] if verb == "rm" => {
+            let gone = all.remove(name).is_some();
+            secrets::save_connections(&dir, &all)?;
+            println!("{}", if gone { format!("{name} is off here") } else { format!("no connection {name} here") });
+            Ok(0)
+        }
+        _ => Err(usage_of("connection")),
+    }
+}
+
+fn connections_list() -> Result<i32, String> {
+    let (dir, _) = folders_target()?;
+    let have = secrets::load(&dir);
+    let all = secrets::connections(&dir);
+    if all.is_empty() {
+        println!("no connection here (amsyos-node connection add <name> <url> --secret <NAME>)");
+    }
+    for (name, c) in all {
+        println!("{name}  {}  key {} ({})", c.url, c.secret, if have.contains_key(&c.secret) { "in the .env" } else { "missing from the .env" });
+    }
+    Ok(0)
+}
+
+/// A line typed at a console with its echo off, or read from stdin when it is no console.
+fn read_hidden(prompt: &str) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    let mut line = String::new();
+    let console = sys::echo_off();
+    if console.is_some() {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+    }
+    let read = std::io::stdin().lock().read_line(&mut line);
+    if let Some(saved) = console {
+        sys::echo_back(saved);
+        eprintln!();
+    }
+    read.map_err(|e| format!("cannot read the value: {e}"))?;
+    if line.trim().is_empty() {
+        return Err("nothing was typed: nothing was written".into());
+    }
+    Ok(line)
+}
+
 /// `allow <name> <folder>`: Node 2.1 (spec v3 §8.3). TODO(review): isolation — set only at
 /// the machine, by the person whose account the node runs as (it reads the folder for the
 /// jobs); never a whole drive or the machine's root, never a folder that holds or lies in the
@@ -886,8 +1013,13 @@ fn disable(args: &[String]) -> Result<i32, String> {
 /// `try`: a job the person starts here, through the same path as a job from the Gateway
 /// (the job account, the same folder layout and limits), without the network.
 fn try_service(args: &[String]) -> Result<i32, String> {
-    let a = Args::parse(args, &["--params", "--input", "--folder", "--timeout", "--limits"], &["--allow-elevated"])?;
+    let a = Args::parse(args, &["--params", "--input", "--folder", "--timeout", "--limits", "--secret"], &["--allow-elevated"])?;
     sys::refuse_identity(a.flag("--allow-elevated"))?;
+    // Spec v3 §20: `--secret NAME` (repeated): the keys of this node's .env the job is given,
+    // as a job of a service that declares them is.
+    let wanted: Vec<String> = a.all("--secret");
+    let values = secrets::values(&config::node_dir(), &wanted)
+        .map_err(|missing| format!("--secret: {} not in {}: amsyos-node secret set NAME", missing.join(", "), secrets::path(&config::node_dir()).display()))?;
     let [id] = a.pos.as_slice() else { return Err("amsyos-node try <service id> [--params '<json>'] [--input <name>=<file>]…".into()) };
     let node_dir = config::node_dir();
     let cfg = Config::load(&node_dir);
@@ -1009,14 +1141,14 @@ fn try_service(args: &[String]) -> Result<i32, String> {
             // A server of its own, for this job alone (nothing is kept warm by `try`).
             let pool = serve::Pool::new(0, 0.0);
             let (ended, how) = serve::execute(
-                &pool, None, &jd, &job_id, &svc, id, &limits, cfg.is_server(), &node_dir, &cfg.jobs_root(), as_node, rx,
+                &pool, None, &jd, &job_id, &svc, id, &limits, cfg.is_server(), &node_dir, &cfg.jobs_root(), as_node, &values, rx,
                 |p| println!("progress: {p}"),
             )
             .await?;
             println!("served: {how}");
             Ok(ended)
         } else {
-            exec::execute(&jd, &svc, &limits, cfg.is_server(), &node_dir, as_node, rx, |p| println!("progress: {p}")).await
+            exec::execute(&jd, &svc, &limits, cfg.is_server(), &node_dir, as_node, &values, rx, |p| println!("progress: {p}")).await
         }
     })?;
     if !ended.cancelled && !ended.timed_out {

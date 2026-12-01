@@ -12,7 +12,6 @@
 //! they are this command's own; the job now is kept in $AMSYOS_SERVE_STATE.
 
 use std::io::{Read, Write};
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -252,6 +251,9 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         #[cfg(unix)]
         ("launch", _) => return unix::launch(rest),
+        // Spec v3 §20 (2.1.13): Windows, a job given secrets (sys_windows.rs `through_wrapper`).
+        #[cfg(windows)]
+        ("secrets-run", 1) => return secrets_run(Path::new(&rest[0])),
         #[cfg(unix)]
         ("can-read", 1) => return Ok(unix::can_read(Path::new(&rest[0]))),
         #[cfg(unix)]
@@ -293,7 +295,8 @@ mod unix {
     }
 
     /// `launch --job <folder> --dir <service folder> --bin <dir> --nice <n> --mem <bytes>
-    /// --cpu-s <seconds> [--cpus <n>] [--gpu-gb <x>] [--serve <state file>] -- <command line>`
+    /// --cpu-s <seconds> [--cpus <n>] [--gpu-gb <x>] [--serve <state file>] [--secrets <file>]
+    /// -- <command line>` (`--secrets`: spec v3 §20, node 2.1.13)
     /// (`--as` is the old name of `--mem`; `--serve`: a server kept warm, node 2.1.2; `--cpus`
     /// and `--gpu-gb`: what the job is told it may use, node 2.1.8)
     pub fn launch(args: &[String]) -> Result<i32, String> {
@@ -358,6 +361,12 @@ mod unix {
         }
         if let Some(gb) = value(opts, "--gpu-gb").and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0 && *x <= 4096.0) {
             cmd.env(crate::exec::GPU_VAR, format!("{gb}"));
+        }
+        // Spec v3 §20 (2.1.13): the secrets its service declares, from the file the node wrote
+        // into the job's folder, deleted here before the command starts.
+        if let Some(file) = value(opts, "--secrets") {
+            let (env, _) = crate::secrets::take_job_file(Path::new(file));
+            cmd.envs(env);
         }
         match value(opts, "--serve") {
             // Node 2.1.2: a server kept warm (serve.rs). `job` is its own folder, not a job's;
@@ -440,4 +449,22 @@ mod unix {
         }
         code
     }
+}
+
+/// `amsyos-job secrets-run <file>` (Windows, spec v3 §20, node 2.1.13): the file the node wrote
+/// into the job's folder holds the secrets its service declares and cmd's command line; it is
+/// deleted at once, and cmd runs with them in its environment, its exit code this one's.
+/// TODO(review): credentials.
+#[cfg(windows)]
+fn secrets_run(file: &Path) -> Result<i32, String> {
+    use std::os::windows::process::CommandExt;
+    let (env, line) = crate::secrets::take_job_file(file);
+    let line = line.ok_or("secrets-run: the job's secrets file is gone or unreadable")?;
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let status = std::process::Command::new(root.join(r"System32\cmd.exe"))
+        .raw_arg(line)
+        .envs(env)
+        .status()
+        .map_err(|e| format!("cannot start cmd: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }

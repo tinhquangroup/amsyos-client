@@ -27,6 +27,8 @@ amsyos-node enable <service id> --dir <folder> --command "<command line>" [--ser
 amsyos-node access services|managed|full [--as-node-default]   the level; full needs an administrator
 amsyos-node access as-node-default on|off          at full: services run as this account by default
 amsyos-node allow <name> <folder>                  2.1: jobs read it in place as folder:<name>/<path>
+amsyos-node secret set <NAME>                      2.1.13: a key into this node's .env (AMSYOS keeps none)
+amsyos-node connection add <name> <url> --secret <NAME>   2.1.13: the organisation's MCP server called from here
 amsyos-node disallow <name> | allowed              (the Gateway learns the name only)
 amsyos-node try <service id> --params '<json>' --input <name>=<file> [--folder <input>=<name>/<path>]
                                                    a job here, before going online

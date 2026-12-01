@@ -40,6 +40,10 @@ pub struct Launch {
     pub serve_state: Option<PathBuf>,
     /// Node 2.1.8: what the job is told it may use of the machine.
     pub given: Given,
+    /// Spec v3 §20 (2.1.13): the secrets its service declares, from the node's `.env`: given
+    /// through a file of its own folder that the job's wrapper reads and deletes (sys_*.rs),
+    /// never on a command line. TODO(review): credentials.
+    pub secrets: Vec<(String, String)>,
 }
 
 /// Node 2.1.8: what every job gets so that Python reads and writes UTF-8 whatever the
@@ -462,6 +466,7 @@ impl Ended {
 /// Runs the switched-on service's command for the job, as the job account, to its end, its
 /// timeout or a cancel. `progress` is called when the progress file changed (every 2 s at
 /// most).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     jd: &JobDir,
     svc: &Service,
@@ -469,6 +474,7 @@ pub async fn execute(
     server: bool,
     node_dir: &Path,
     as_node: bool,
+    secrets: &[(String, String)],
     mut cancel: watch::Receiver<bool>,
     mut progress: impl FnMut(u8),
 ) -> Result<Ended, String> {
@@ -486,6 +492,7 @@ pub async fn execute(
         as_node,
         serve_state: None,
         given,
+        secrets: secrets.to_vec(),
     };
     let started = Instant::now();
     let spawned = tokio::task::spawn_blocking(move || sys::spawn(&launch)).await.map_err(|e| e.to_string())??;

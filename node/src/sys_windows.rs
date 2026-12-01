@@ -666,7 +666,46 @@ pub fn may_raise_to_full() -> bool {
     is_elevated()
 }
 
+/// A console's echo turned off for a value typed there (`amsyos-node secret set`); None when
+/// stdin is no console (a value piped in).
+pub fn echo_off() -> Option<u32> {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE};
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) == 0 {
+            return None;
+        }
+        SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT);
+        Some(mode)
+    }
+}
+
+pub fn echo_back(saved: u32) {
+    use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
+    unsafe {
+        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), saved);
+    }
+}
+
 pub fn give_back(_path: &Path, _owner: Option<(u32, u32)>) {}
+
+/// Spec v3 §20 (2.1.13): a job given secrets starts as `amsyos-job.exe secrets-run <file>`,
+/// which reads the file (the values and cmd's own command line), deletes it, and runs cmd with
+/// them in its environment: never a value on a command line, and no character of one to escape.
+/// None for a job given none. TODO(review): credentials.
+fn through_wrapper(l: &Launch, prefix: &str) -> Result<Option<(PathBuf, String)>, String> {
+    if l.secrets.is_empty() {
+        return Ok(None);
+    }
+    let file = l.job_dir.join(crate::secrets::JOB_FILE);
+    let inner = format!("/d /s /c \"{prefix}{}\"", l.command);
+    crate::util::write_file(&file, crate::secrets::job_file_body(&l.secrets, Some(&inner)).as_bytes(), false)
+        .map_err(|e| format!("cannot write the job's secrets file: {e}"))?;
+    let wrapper = config::job_bin();
+    let line = format!("\"{}\" secrets-run \"{}\"", wrapper.display(), file.display());
+    Ok(Some((wrapper, line)))
+}
 
 /// TODO(review): isolation — `node.exec` and an `as_node` service's direct job at `full`: the
 /// node's own account (CreateProcessW, no logon), `cmd.exe /d /s /c` with the contract's
@@ -691,11 +730,12 @@ fn spawn_as_node(l: &Launch) -> Result<Spawned, String> {
     si.hStdOutput = out_w;
     si.hStdError = err_w;
     let cmd_exe = system_root().join(r"System32\cmd.exe");
-    let app = wide(&cmd_exe);
-    let mut line: Vec<u16> = OsStr::new(&format!("\"{}\" /d /s /c \"{prefix}{}\"", cmd_exe.display(), l.command))
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let (exe, text) = match through_wrapper(l, &prefix)? {
+        Some(w) => w,
+        None => (cmd_exe.clone(), format!("\"{}\" /d /s /c \"{prefix}{}\"", cmd_exe.display(), l.command)),
+    };
+    let app = wide(&exe);
+    let mut line: Vec<u16> = OsStr::new(&text).encode_wide().chain(Some(0)).collect();
     let cwd = wide(&l.service_dir);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe {
@@ -795,10 +835,31 @@ pub fn spawn(l: &Launch) -> Result<Spawned, String> {
     // command line too long (below) for all the job is told (`Launch::told`) keeps Python's
     // UTF-8 only, then none of it, so that a command that started before still starts.
     let cmd_exe = system_root().join(r"System32\cmd.exe");
-    let app = wide(&cmd_exe);
     let told = l.told();
+    let mut exe = cmd_exe.clone();
     let mut line: Vec<u16> = Vec::new();
+    let mut wrapped = false;
+    if !l.secrets.is_empty() {
+        // Spec v3 §20: the wrapper's line is short, so the job is told all of it.
+        let prefix = job_vars(l, &told).inspect_err(|_| password.iter_mut().for_each(|c| *c = 0))?;
+        match through_wrapper(l, &prefix) {
+            Ok(Some((w, text))) => {
+                exe = w;
+                line = OsStr::new(&text).encode_wide().chain(Some(0)).collect();
+                wrapped = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                password.iter_mut().for_each(|c| *c = 0);
+                return Err(e);
+            }
+        }
+    }
+    let app = wide(&exe);
     for keep in [told.len(), told.len().min(crate::exec::UTF8_VARS.len()), 0] {
+        if wrapped {
+            break;
+        }
         let prefix = match job_vars(l, &told[..keep]) {
             Ok(p) => p,
             Err(e) => {
@@ -1168,7 +1229,7 @@ pub fn diag(service_dir: Option<PathBuf>) -> Result<i32, String> {
     let fake = Launch {
         job_dir: dir.clone(), service_dir: dir.clone(), command: String::new(), cpu: 1.0,
         ram_gb: 1.0, max_runtime_s: 10, server: true, node_dir: config::node_dir(),
-        as_node: false, serve_state: None, given: Default::default(),
+        as_node: false, serve_state: None, given: Default::default(), secrets: Vec::new(),
     };
     let block = env_block(&fake);
     let desk = wide(r"winsta0\default");

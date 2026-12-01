@@ -56,7 +56,8 @@ jitter).
    ```
    {"t": "hello", "node": "n_…", "sig": "<base64url Ed25519 signature>",
     "machine": Machine, "services": ["t_amsyos.node.hello", …], "running": ["j_…", …],
-    "slots": 1, "idle_s": 412, "load": 0.12, "folders": ["docs", …]}
+    "slots": 1, "idle_s": 412, "load": 0.12, "folders": ["docs", …],
+    "connections": ["crm", …]}
    ```
    `sig` signs the UTF-8 bytes of `"amsyos-node-hello\n" + node + "\n" + nonce`.
 3. Gateway → `{"t": "welcome", "node": "n_…", "org": "t_…", "kind": "workstation",
@@ -64,7 +65,8 @@ jitter).
    4401 (unknown node or bad signature: join again), 4403 (the node was removed: join
    again), 4409 (a newer connection of the same node took over: stop this one).
 4. Node → every 30 s: `{"t": "beat", "services": [...], "running": [...], "slots": 1,
-   "idle_s": 412, "load": 0.12}`. A node unheard for 90 s is offline. A connection stuck
+   "idle_s": 412, "load": 0.12, "connections": [...]}` (`connections`, 2.1.13: §8). A node
+   unheard for 90 s is offline. A connection stuck
    open with nothing going (a customer, 2026-11-26: 2 h 45 min, the TCP kept alive by a proxy)
    is ended from both sides: the Gateway closes a connection whose node has not beaten for
    120 s; the node (2.1.12) gives every send 30 s, reconnects when it has heard nothing for
@@ -114,6 +116,11 @@ Gateway → node:
  "limits": {"cpu": 1, "ram_gb": 1.0, "gpu": "none" | "optional" | "required",
             "vram_gb": null, "max_runtime_s": 3600, "max_output_mb": 200}}
 ```
+
+Spec v3 §20 (2.1.13, §8): a job of a service that declares keys also carries `"secrets":
+["CRM_TOKEN", …]` (names, at most 20; never a value), and a tool of the organisation's
+connection carries `"connection": {"name": "crm", "tool": "find_customer"}` in place of a
+service the node switched on.
 
 A job of a service (not `node.exec`) also carries `"serve_key": "<64 hex>"` (2.1.2): who may
 share a warm server with it (§4), a digest of the service, its version, the workspace and who
@@ -632,3 +639,45 @@ restarts itself.
   node refuse new jobs (`node.exec` still runs; the kernel places a refused job again) until the
   running ones end; then it restarts into it. A node whose jobs run back to back is so never left
   on an old program.
+
+## 8. Keys on the node (2.1.13; spec v3 §20)
+
+AMSYOS keeps no value of an organisation's key (the owner, 2026-12-01). The person at the machine
+keeps them in the node folder's `.env` (`%LOCALAPPDATA%\AMSYOS\Node\.env`,
+`~/.local/share/amsyos-node/.env`; a profile's in its own folder), which only the node's account
+reads; the kernel sends names only.
+
+```
+amsyos-node secret set <NAME>          typed (not shown) or piped in; written to the .env
+amsyos-node secret rm <NAME>
+amsyos-node secrets                    the names there, never a value
+amsyos-node connection add <name> <url> --secret <NAME>
+amsyos-node connection rm <name>
+amsyos-node connections                each one, and whether its key is in the .env
+amsyos-node try <id> --secret <NAME>…  a try given those keys
+```
+
+- **A service's keys.** A service of `compute: node` may declare `secrets: [NAME, …]` (its card's
+  `secrets:`; kernel/manifest.py). Its job carries the names; the node takes their values from
+  its `.env` and fails the job at once, `SERVICE_ERROR` with a hint that begins
+  `SECRET_MISSING: NAME not in this node's .env`, when one is not there. A job as `amsyos-job`
+  gets them through `.amsyos-secrets`, a file of its own folder (a warm server's: of the
+  server's folder) that the wrapper reads, deletes, and puts into the command's environment
+  before it starts: `amsyos-job launch --secrets <file>` on Linux, `amsyos-job secrets-run
+  <file>` on Windows (which also takes cmd's command line from the file, so no value is ever on
+  a command line nor escaped for cmd). A job as the node's own account gets them in its
+  environment. A `node.exec` gets none. Every value of 6 characters or more is replaced with
+  `[secret NAME]` in whatever the node sends back (`hint`, `said`) and in its log of the job.
+- **A connection's tools.** The person switches a connection on here with the server's address
+  and the name of its key; the node's `hello` and `beat` name the connections whose key is in
+  the `.env` (`connections`). The kernel lets a tool of the organisation's connection in only
+  when one of its nodes online names it, and sends it only to such a node, as `connection:
+  {name, tool}` with the tool's arguments as `params`. The node calls the server itself (MCP
+  over Streamable HTTP, `initialize` and a session, `Authorization: Bearer` with the key), to
+  the address of its own `connections.json` (never one the message names), and puts what the
+  tool said, its text blocks (a line for any other block, or its structured content when it has
+  no text), as the output `text`. A tool that answers `isError` fails the job with its text.
+  Missions, rules and orders reach a connection's tools this way, with no client.
+- An older node ignores `secrets` (its job runs without them) and refuses a `connection` job (the
+  service is not switched on there).
+

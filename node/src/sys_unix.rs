@@ -366,6 +366,7 @@ fn spawn_as_node(l: &Launch) -> Result<Spawned, String> {
         .env("PATH", format!("{}:{path}", config::bin_dir().display()))
         .env("PYTHONPATH", crate::pymod::pythonpath(inherited.as_deref()))
         .envs(l.told()) // 2.1.8: UTF-8, its cores and GPU memory (what the node's own sets stays)
+        .envs(l.secrets.iter().map(|(k, v)| (k.as_str(), v.as_str()))) // spec v3 §20: its own account
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -438,6 +439,16 @@ pub fn spawn(l: &Launch) -> Result<Spawned, String> {
     }
     if let Some(state) = &l.serve_state {
         cmd.args(["--serve", &state.to_string_lossy()]);
+    }
+    // Spec v3 §20 (2.1.13): the secrets its service declares, in a file of its own folder that
+    // `launch` reads and deletes before the command starts; never on the command line.
+    // TODO(review): credentials.
+    if !l.secrets.is_empty() {
+        let file = l.job_dir.join(crate::secrets::JOB_FILE);
+        crate::util::write_file(&file, crate::secrets::job_file_body(&l.secrets, None).as_bytes(), true)
+            .map_err(|e| format!("cannot write the job's secrets file: {e}"))?;
+        job_may_read(&file);
+        cmd.args(["--secrets", &file.to_string_lossy()]);
     }
     cmd.args(["--", &l.command]);
     cmd.env_clear().env("PATH", SYS_PATH);
@@ -524,6 +535,30 @@ pub fn access_target() -> Result<(PathBuf, Option<(u32, u32)>), String> {
 /// TODO(review): isolation — raising to `full` needs an administrator at the machine: sudo.
 pub fn may_raise_to_full() -> bool {
     is_elevated()
+}
+
+/// A console's echo turned off for a value typed there (`amsyos-node secret set`); None when
+/// stdin is no terminal (a value piped in).
+pub fn echo_off() -> Option<libc::termios> {
+    unsafe {
+        if libc::isatty(0) == 0 {
+            return None;
+        }
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(0, &mut t) != 0 {
+            return None;
+        }
+        let saved = t;
+        t.c_lflag &= !libc::ECHO;
+        libc::tcsetattr(0, libc::TCSANOW, &t);
+        Some(saved)
+    }
+}
+
+pub fn echo_back(saved: libc::termios) {
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, &saved);
+    }
 }
 
 pub fn give_back(path: &Path, owner: Option<(u32, u32)>) {

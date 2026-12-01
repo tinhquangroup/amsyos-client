@@ -45,6 +45,7 @@ INPUT_KEYS = (
 )  # fmt: skip
 SPEC_KEYS = (
     "tags", "docs", "schemas", "contract", "controls", "pilot", "estimate_per", "tests", "cache",
+    "secrets",
 )  # fmt: skip
 # A card's `docs` (a customer, 2026-11-26): what describe shows whole, read without a machine.
 DOCS_MAX = 4000
@@ -1931,6 +1932,7 @@ TEMPLATE: tuple[tuple[str, str, str], ...] = (
     ("serve", "or beside command: a server kept warm between jobs", "python server.py"),
     ("models", "public Hugging Face models the code loads, pinned", '["org/name@<40 hex>"]'),
     ("resources", "gpu: none|optional|required; min_vram_gb, cpu, ram_gb, disk_gb", ""),
+    ("secrets", "where node: keys its jobs get from your node's .env (names only)", "[CRM_TOKEN]"),
     ("effect", "pure | read | write | external (acts outside AMSYOS)", "pure"),
     ("estimate", "how long one call takes, until runs measure it", "30s"),
 )
