@@ -13,7 +13,22 @@ or `$AMSYOS_HOME`):
   `.in-use`, held open by every process that runs that version (entry.py `hold`), so that
   a version in use is never deleted.
 - `current`: one line, the version the shims run; `previous`: the one before it (--rollback).
-- `state/update-check.json`: when the newest version was last asked (at most once a day).
+- `state/update-check.json`: when the newest version was last asked (at most once a day),
+  and what the Gateway said since (U1).
+- `state/auto-update`: `on` or `off`, the person's choice (U4); `state/update.lock` while
+  one `self-update` installs.
+
+Told at once (spec v3 §3.2.1, the owner, 2026-12-01: "khi có bản mới phải ưu tiên nhắc nhở
+client AI cập nhật bản mới nhất"):
+- U1: every MCP answer to an older `amsyos` carries the newest version and its priority
+  (`learn`, from api.py), and a coding agent's first call of each run asks latest.json afresh
+  (`notice(fresh=True)`); the daily check stays for the rest.
+- U2: the priority (`normal`, `important`, `required`) decides where it is said: `normal`
+  after the command's output; `important` and `required` before it, as the next thing to do;
+  `required` also says when older versions are refused.
+- U3: at a run's first call it is the first line of the session's reminder (primer.py).
+- U4: with the person's yes (asked at login, or `self-update --auto on`), that first call
+  starts `self-update --if-needed` in the background (detach.py) instead of asking the agent.
 
 `amsyos install` (run once with `uvx --from <wheel URL> amsyos install`) makes the layout,
 installs the newest version and puts `bin` on PATH. `amsyos self-update` runs in the
@@ -40,7 +55,7 @@ from typing import Any
 
 import httpx
 
-from amsyos_cli import __version__
+from amsyos_cli import __version__, detach
 from amsyos_cli.common import (
     DEFAULT_GATEWAY,
     CliError,
@@ -52,6 +67,14 @@ from amsyos_cli.common import (
 )
 
 CHECK_EVERY_S = 24 * 3600  # the newest version is asked at most once a day
+PRIORITIES = ("normal", "important", "required")  # the lowest first (gateway/cli_routes.py)
+URGENT = frozenset({"important", "required"})  # said before the command's output
+H_NEWEST = "x-amsyos-cli-newest"  # an MCP answer's headers, to an older amsyos (U1)
+H_PRIORITY = "x-amsyos-cli-priority"
+H_REQUIRED = "x-amsyos-cli-required"  # "<version> <ISO time older ones are refused>"
+AUTO = "auto-update"  # state/auto-update: on | off (U4)
+LOCK = "update.lock"
+LOCK_STALE_S = 15 * 60
 CHECK_TIMEOUT_S = 3.0  # a command never waits longer than this for the daily check
 NO_CHECK = "AMSYOS_NO_UPDATE_CHECK"  # set: no daily check (the smoke test sets it)
 OK = ".ok"
@@ -193,7 +216,11 @@ def gateway() -> str:
 
 def latest(where: str, timeout: float = 20.0) -> dict[str, Any]:
     try:
-        answer = httpx.get(f"{where}/cli/latest.json", timeout=timeout)
+        # The version in the User-Agent: the Gateway says the priority for this one (U2).
+        answer = httpx.get(
+            f"{where}/cli/latest.json", timeout=timeout,
+            headers={"User-Agent": f"amsyos-cli/{__version__}"},
+        )  # fmt: skip
     except httpx.HTTPError as exc:
         raise CliError("UNREACHABLE", f"cannot reach {where}: {exc}") from None
     if answer.status_code != 200:
@@ -465,26 +492,71 @@ def _windows_path(where: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------- the daily check
-def checked(layout: Layout, *, force: bool = False) -> dict[str, Any] | None:
-    """The newest version and min_version, asked at most once a day (a short timeout; a
-    failure is no answer), kept in state/update-check.json."""
-    state = layout.root / "state" / "update-check.json"
+def _state(layout: Layout) -> Path:
+    return layout.root / "state" / "update-check.json"
+
+
+def _kept(layout: Layout) -> dict[str, Any] | None:
     with contextlib.suppress(OSError, ValueError, TypeError):
-        kept = obj(json.loads(state.read_text(encoding="utf-8")))
-        if not force and time.time() - float(kept.get("checked_at") or 0) < CHECK_EVERY_S:
-            return kept
+        return obj(json.loads(_state(layout).read_text(encoding="utf-8")))
+    return None
+
+
+def _keep(layout: Layout, kept: dict[str, Any]) -> None:
+    state = _state(layout)
+    with contextlib.suppress(OSError):
+        state.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(kept), encoding="utf-8")
+        tmp.replace(state)
+
+
+def checked(layout: Layout, *, force: bool = False) -> dict[str, Any] | None:
+    """The newest version, its priority and min_version, asked at most once a day, or now
+    (`force`: a coding agent's first call, the SessionStart hook), with a short timeout, kept
+    in state/update-check.json; what was kept when the Gateway cannot be asked."""
+    kept = _kept(layout)
+    if kept and not force and time.time() - float(kept.get("checked_at") or 0) < CHECK_EVERY_S:
+        return kept
     try:
         told = latest(gateway(), timeout=CHECK_TIMEOUT_S)
     except CliError:
-        return None
+        return kept
     kept = {
         "checked_at": time.time(), "newest": str(told["version"]),
         "min_version": str(told.get("min_version") or ""), "install": install_line(told),
+        "priority": str(told.get("priority") or "normal"),
+        "required": str(told.get("required") or ""),
     }  # fmt: skip
-    with contextlib.suppress(OSError):
-        state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps(kept), encoding="utf-8")
+    _keep(layout, kept)
     return kept
+
+
+# What the Gateway's headers said in this process (U1): {newest, priority, required}.
+LEARNED: dict[str, str] = {}
+
+
+def learn(headers: Any) -> None:
+    """An MCP answer's headers (api.py): a newer amsyos than this one, kept for the rest of
+    this command and the next ones. Never fails a call."""
+    try:
+        newest = str(headers.get(H_NEWEST) or "").strip()
+        if not newest or numbers(newest) <= numbers(__version__):
+            return
+        said = {
+            "newest": newest,
+            "priority": str(headers.get(H_PRIORITY) or "normal").strip(),
+            "required": str(headers.get(H_REQUIRED) or "").strip(),
+        }
+        if said == LEARNED:
+            return
+        LEARNED.clear()
+        LEARNED.update(said)
+        layout = Layout(home())
+        kept = _kept(layout) or {}
+        _keep(layout, {**kept, **said, "checked_at": time.time()})
+    except Exception:  # noqa: S110 - a notice never breaks the command it rides on
+        pass
 
 
 # A customer's feedback (2026-11-21): an agent in auto mode was refused `amsyos self-update`
@@ -498,30 +570,203 @@ MISSES = (
 )
 
 
+# U2: what staying on this version costs, by the release's priority.
+MISSES_IMPORTANT = (
+    "it fixes the amsyos command itself, which AMSYOS's server cannot fix for this version"
+)
+
+
+def _required(told: dict[str, Any]) -> tuple[str, str]:
+    """(the version, when older ones are refused) of a `required` release; ("", "") else."""
+    version, _, at = str(told.get("required") or "").partition(" ")
+    return version, at
+
+
+def _misses(priority: str, required: tuple[str, str]) -> str:
+    if priority == "required" and required[0]:
+        return f"from {required[1] or 'now'} AMSYOS refuses amsyos older than {required[0]}"
+    return MISSES_IMPORTANT if priority in URGENT else MISSES
+
+
 def update_lines(told: dict[str, Any]) -> list[str]:
     """A notice (`notice`) in two lines: the version and the one command, then who runs it
-    and what staying on this version misses."""
-    return [
-        f"update: {told['newest']} available (this is {told['installed']}): {told['command']}",
-        f"  {FOR_PERSON}; {MISSES}",
-    ]
+    and what staying on this version misses. `important` and `required` say it as the next
+    thing to do (main.py says them before the command's output)."""
+    head = f"update: {told['newest']} available (this is {told['installed']})"
+    priority = str(told.get("priority") or "normal")
+    if priority in URGENT:
+        return [
+            f"{head}, {priority}: run {told['command']} before your next amsyos command",
+            f"  {FOR_PERSON}; {told['misses']}",
+        ]
+    return [f"{head}: {told['command']}", f"  {FOR_PERSON}; {told['misses']}"]
 
 
-def notice(command: str | None) -> dict[str, Any] | None:
-    """For each command (main.py): `{installed, newest, command, who, misses}` when a newer
-    version is out, from the daily check; None when current, when told not to, for the
-    update commands themselves, or when the check fails."""
+def first_line(told: dict[str, Any]) -> str:
+    """The session reminder's first line when a newer amsyos is out (U3, primer.py)."""
+    priority = str(told.get("priority") or "normal")
+    marked = f", {priority}" if priority in URGENT else ""
+    return (
+        f"- Update first: {told['command']} ({told['installed']} here, {told['newest']} is "
+        f"out{marked}); {FOR_PERSON}"
+    )
+
+
+def _notice_of(kept: dict[str, Any], layout: Layout) -> dict[str, Any] | None:
+    newest = str(kept.get("newest") or "")
+    if numbers(newest) <= numbers(__version__):
+        return None
+    how = "amsyos self-update"
+    if not layout.ok(__version__) and kept.get("install"):  # not run from AMSYOS_HOME
+        how = str(kept["install"])
+    priority = str(kept.get("priority") or "normal")
+    if priority not in PRIORITIES:
+        priority = "normal"
+    required = _required(kept)
+    told: dict[str, Any] = {
+        "installed": __version__, "newest": newest, "command": how, "priority": priority,
+        "who": FOR_PERSON, "misses": _misses(priority, required),
+    }  # fmt: skip
+    if required[0]:
+        told["required"] = {"version": required[0], "refused_from": required[1]}
+    return told
+
+
+def notice(command: str | None, *, fresh: bool = False) -> dict[str, Any] | None:
+    """For each command (main.py): `{installed, newest, command, priority, who, misses}`
+    when a newer version is out, from the daily check, or asked now (`fresh`: a coding
+    agent's first call of a run); None when current, when told not to, or for the update
+    commands themselves."""
     if os.environ.get(NO_CHECK) or command in {"self-update", "install", None}:
         return None
     layout = Layout(home())
-    kept = checked(layout)
-    if not kept or numbers(str(kept.get("newest") or "")) <= numbers(__version__):
+    kept = checked(layout, force=fresh)
+    return _notice_of(kept, layout) if kept else None
+
+
+def learned() -> dict[str, Any] | None:
+    """A newer amsyos the Gateway's answers told this command of (U1), as `notice` says it."""
+    if not LEARNED or os.environ.get(NO_CHECK):
         return None
-    how = "amsyos self-update" if layout.ok(__version__) else str(kept.get("install"))
-    return {
-        "installed": __version__, "newest": kept["newest"], "command": how,
-        "who": FOR_PERSON, "misses": MISSES,
-    }  # fmt: skip
+    return _notice_of(dict(LEARNED), Layout(home()))
+
+
+# ---------------------------------------------------------------- U4: by itself
+def auto_choice(layout: Layout | None = None) -> bool | None:
+    """The person's choice: True (on), False (off), None (not asked yet)."""
+    try:
+        said = ((layout or Layout(home())).root / "state" / AUTO).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return {"on": True, "off": False}.get(said.strip())
+
+
+def set_auto(on: bool) -> Path:
+    path = Layout(home()).root / "state" / AUTO
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("on\n" if on else "off\n", encoding="utf-8")
+    return path
+
+
+def _lock_held(layout: Layout) -> bool:
+    path = layout.root / "state" / LOCK
+    try:
+        return time.time() - path.stat().st_mtime < LOCK_STALE_S
+    except OSError:
+        return False
+
+
+def auto_start(told: dict[str, Any]) -> str | None:
+    """At a coding agent's first call, with auto-update on and this the installed current
+    version: `self-update --if-needed` started so that it outlives this command; the line to
+    say, or None (then the agent is told to update, as without it)."""
+    layout = Layout(home())
+    if auto_choice(layout) is not True or layout.current() != __version__:
+        return None
+    if not layout.ok(__version__) or _lock_held(layout):
+        return None
+    started = detach.start(
+        [sys.executable, "-m", "amsyos_cli", "self-update", "--if-needed"], purpose="update"
+    )
+    if not started.ok:
+        return None
+    return (
+        f"- amsyos is updating itself to {told['newest']} in the background (auto-update on; "
+        "off: amsyos self-update --auto off): the next amsyos commands run it"
+    )
+
+
+def ask_auto() -> list[str]:
+    """At login (main.py): the person asked once, in a terminal, whether amsyos updates
+    itself at a coding agent's first call; an agent's login gets one line for the person.
+    Nothing when chosen already or not installed with `amsyos install`."""
+    layout = Layout(home())
+    if os.environ.get(NO_CHECK) or auto_choice(layout) is not None or not layout.ok(__version__):
+        return []
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return [
+            "amsyos can update itself in the background at the start of each coding agent's "
+            "session: the person turns it on with amsyos self-update --auto on"
+        ]
+    sys.stderr.write(
+        "Let amsyos update itself in the background at the start of each coding agent's "
+        "session? [Y/n] "
+    )
+    sys.stderr.flush()
+    try:
+        said = input().strip().lower()
+    except (EOFError, OSError):
+        return []
+    on = said not in {"n", "no", "off"}
+    set_auto(on)
+    how = "off: amsyos self-update --auto off" if on else "on: amsyos self-update --auto on"
+    return [f"auto-update {'on' if on else 'off'} ({how})"]
+
+
+def auto_cmd(out: Out, on: bool) -> int:
+    """`amsyos self-update --auto on|off`."""
+    path = set_auto(on)
+    layout = Layout(home())
+    lines = [f"auto-update {'on' if on else 'off'} ({path})"]
+    if on:
+        lines.append(
+            "  the first amsyos command of each coding agent's session installs a newer "
+            "version in the background; the next commands run it"
+        )
+        if not layout.ok(__version__):
+            lines.append(
+                f"  this amsyos is not the one installed in {layout.root}: it starts once "
+                "amsyos install made it so"
+            )
+    out.emit({"auto_update": on, "file": str(path)}, *lines)
+    return 0
+
+
+@contextlib.contextmanager
+def _locked(layout: Layout) -> Any:
+    """One `self-update` installing at a time (two sessions' first calls, the hook)."""
+    path = layout.root / "state" / LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if _lock_held(layout):
+                raise CliError(
+                    "UPDATE_RUNNING",
+                    "another amsyos self-update is installing now: wait a minute, then "
+                    "amsyos --version",
+                ) from None
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        os.close(fd)
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
 
 
 # ---------------------------------------------------------------- the commands
@@ -723,8 +968,8 @@ def self_update(
             f"or a run through uvx): install it once with {how} (it removes the old one "
             "too)",
         )
-    if if_needed and not _needed(layout, current):
-        return 0  # silent when current (the SessionStart hook)
+    if if_needed and (not _needed(layout, current) or _lock_held(layout)):
+        return 0  # silent when current, or another one installs (the hook, U4's start)
     told = latest(gateway())
     version = str(told["version"])
     newer = numbers(version) > numbers(current)
@@ -761,9 +1006,10 @@ def self_update(
             f"amsyos {version} is installed, checked and current: nothing to do",
         )
         return 0
-    install_version(layout, told)
-    before = switch(layout, version)
-    gone, busy = prune(layout)
+    with _locked(layout):
+        install_version(layout, told)
+        before = switch(layout, version)
+        gone, busy = prune(layout)
     kept = [v for v in layout.installed() if v != version]
     answer |= {"now": version, "before": before, "kept": kept, "removed": gone,
                "kept_in_use": busy}  # fmt: skip
@@ -775,9 +1021,9 @@ def self_update(
 
 
 def _needed(layout: Layout, current: str) -> bool:
-    """--if-needed: a newer version out, or this one below the Gateway's min_version, as
-    the daily check says (no network when it asked in the last day)."""
-    kept = checked(layout)
+    """--if-needed: a newer version out, or this one below the Gateway's min_version, asked
+    now (U1: the SessionStart hook and U4's start run it once a session)."""
+    kept = checked(layout, force=True)
     if not kept:
         return False
     newest, least = str(kept.get("newest") or ""), str(kept.get("min_version") or "")

@@ -140,6 +140,7 @@ async def cmd_login(args: argparse.Namespace, out: Out) -> int:
     written, said = primer.after_login(creds.gateway)
     if written:
         answer["brief_written"] = written
+    said += updates.ask_auto()  # U4: may amsyos update itself? The person, once
     out.emit({"logged_in": True, **answer}, *lines, *said)
     return 0
 
@@ -192,6 +193,7 @@ async def cmd_setup(args: argparse.Namespace, out: Out) -> int:
     written, said = primer.after_login(creds.gateway)
     if written:
         answer["brief_written"] = written
+    said += updates.ask_auto()  # U4: may amsyos update itself? The person, once
     out.emit(answer, *lines, *said)
     return 0
 
@@ -337,6 +339,8 @@ async def _send_files(api: Api, out: Out, params: dict[str, Any], local: dict[st
 
 async def cmd_self_update(args: argparse.Namespace, out: Out) -> int:
     """`amsyos self-update` (amsyos_cli/update.py)."""
+    if args.auto:
+        return updates.auto_cmd(out, args.auto == "on")
     return updates.self_update(
         out, plan=args.plan, rollback=args.rollback, if_needed=args.if_needed,
         check=args.check, force=args.force,
@@ -2254,6 +2258,11 @@ def parser() -> Parser:
         "otherwise: the SessionStart hook's way",
     )  # fmt: skip
     p.add_argument("--force", action="store_true", help="install it even when it is not newer")
+    p.add_argument(
+        "--auto", choices=["on", "off"],
+        help="the person's choice, nothing installed now: on, the first amsyos command of each "
+        "coding agent's session installs a newer version in the background",
+    )  # fmt: skip
 
     p = add(
         "install", cmd_install,
@@ -2669,20 +2678,35 @@ def main(argv: list[str] | None = None) -> int:
         top.print_help()
         return 2
     began = time.monotonic()
-    # At most once a day: a newer amsyos out? One line on stderr, `update` in JSON.
-    told = updates.notice(getattr(args, "command", None))
+    command = getattr(args, "command", None)
+    # The owner, 2026-12-01: a coding agent's first `amsyos` of each run is reminded of
+    # AMSYOS's ways, once, before the command's output (amsyos_cli/primer.py).
+    reminder = primer.first_call(command)
+    # A newer amsyos out (spec v3 §3.2.1)? Asked afresh at a run's first call, else at most
+    # once a day, and told by the Gateway's answers in between (U1); `update` in JSON.
+    told = updates.notice(command, fresh=reminder is not None)
+    first = False  # the update said before the command's output
     if told is not None:
         out.extra["update"] = told
+        if reminder:  # U3 and U4: the reminder's first line, or the update already started
+            started = updates.auto_start(told)
+            reminder.insert(1, started or updates.first_line(told))
+            first = True
+            if started:
+                told["updating"] = True
     ending = session_ending()  # its last 2 hours: the agent tells the person in time
     if ending is not None:
         out.extra["session_ending"] = ending
-    # The owner, 2026-12-01: a coding agent's first `amsyos` of each run is reminded of
-    # AMSYOS's ways, once, before the command's output (amsyos_cli/primer.py).
-    reminder = primer.first_call(getattr(args, "command", None))
     if reminder:
         out.extra["session"] = reminder
         if not out.json:
             sys.stderr.write("".join(f"{line}\n" for line in reminder))
+    # U2: an important or required update is the next thing to do: said before the output.
+    if told is not None and not first and told.get("priority") in updates.URGENT and not out.json:
+        sys.stderr.write("".join(f"{line}\n" for line in updates.update_lines(told)))
+        first = True
+    if first and not out.json:
+        out.extra.pop("update", None)  # said; `whoami` does not say it again
     try:
         code = asyncio.run(func(args, out))
     except CliError as err:
@@ -2691,9 +2715,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"stopped after {time.monotonic() - began:.0f}s\n")
         return 130
     around.said(out)  # what others in the workspace did, after the command's own output
-    said = getattr(args, "command", None) == "whoami" and code == 0  # whoami says it itself
-    if told is not None and not out.json and not said:
-        sys.stderr.write("".join(f"{line}\n" for line in updates.update_lines(told)))
+    said = first or (command == "whoami" and code == 0)  # whoami says it itself
+    late = told or updates.learned()  # U1: the Gateway's answers told it in this command
+    if late is not None and not out.json and not said:
+        sys.stderr.write("".join(f"{line}\n" for line in updates.update_lines(late)))
     if ending is not None and not out.json:
         sys.stderr.write(ending + "\n")
     return code

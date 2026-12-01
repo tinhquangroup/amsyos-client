@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from amsyos_cli import __version__, around, repo
+from amsyos_cli import update as updates
 from amsyos_cli.common import CliError, Credentials, Out, short
 from amsyos_cli.instance import instance_of
 
@@ -152,6 +153,7 @@ class Api:
 
     async def _seen(self, response: httpx.Response) -> None:
         self._status = response.status_code
+        updates.learn(response.headers)  # a newer amsyos, told in the answer (spec v3 §3.2.1)
 
     def _away(self, exc: BaseException) -> _NotAnsweredError:
         """AMSYOS did not answer: unreachable, its proxy's 502/503/504, or the call's MCP
