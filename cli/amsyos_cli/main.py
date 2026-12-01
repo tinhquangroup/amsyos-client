@@ -15,7 +15,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
-from amsyos_cli import __version__, around, brief, naming, repo, standards
+from amsyos_cli import __version__, around, brief, naming, primer, repo, standards
 from amsyos_cli import adapters as hosts
 from amsyos_cli import card as cards
 from amsyos_cli import local as local_run
@@ -136,7 +136,11 @@ async def cmd_login(args: argparse.Namespace, out: Out) -> int:
             save_credentials(creds)
         # Codex, 2026-11-20: one overview right after login, as `whoami` gives it.
         answer, lines = await overview(api, Path.cwd(), shown=shown)
-    out.emit({"logged_in": True, **answer}, *lines)
+    # The owner, 2026-12-01: AMSYOS's brief for every project of this host (primer.py).
+    written, said = primer.after_login(creds.gateway)
+    if written:
+        answer["brief_written"] = written
+    out.emit({"logged_in": True, **answer}, *lines, *said)
     return 0
 
 
@@ -184,7 +188,11 @@ async def cmd_setup(args: argparse.Namespace, out: Out) -> int:
         answer.update(told)
         lines += more
     setups.remember(setup, creds)  # the code's hash beside its token, for `setup` again
-    out.emit(answer, *lines)
+    # The owner, 2026-12-01: AMSYOS's brief for every project of this host (primer.py).
+    written, said = primer.after_login(creds.gateway)
+    if written:
+        answer["brief_written"] = written
+    out.emit(answer, *lines, *said)
     return 0
 
 
@@ -2668,6 +2676,13 @@ def main(argv: list[str] | None = None) -> int:
     ending = session_ending()  # its last 2 hours: the agent tells the person in time
     if ending is not None:
         out.extra["session_ending"] = ending
+    # The owner, 2026-12-01: a coding agent's first `amsyos` of each run is reminded of
+    # AMSYOS's ways, once, before the command's output (amsyos_cli/primer.py).
+    reminder = primer.first_call(getattr(args, "command", None))
+    if reminder:
+        out.extra["session"] = reminder
+        if not out.json:
+            sys.stderr.write("".join(f"{line}\n" for line in reminder))
     try:
         code = asyncio.run(func(args, out))
     except CliError as err:
