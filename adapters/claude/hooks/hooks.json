@@ -1,5 +1,5 @@
 {
-  "description": "AMSYOS: before a shell command that asks for a power (amsyos grant ask), the host's own Allow/Deny, Allow approving it in the person's name; at start, a newer amsyos installed when one is out (at most one check a day, silent otherwise), the project's brief from the last sync written into the skill's brief.md and refreshed in the background; on a prompt, at most once a minute, what others in the workspace did that this project was not told yet (at most 5 lines, nothing on any error); before compaction, a checkpoint of open work; before the turn ends, a hold while a background task of this run (amsyos bg start) ended unread or is quiet, overdue or lost (until it is looked at, at most twice a state, never for a task that runs well), or a check set for later in this project is due (amsyos later). Deterministic, no model, quiet, within 3 s.",
+  "description": "AMSYOS: before a tool reads or writes a .env, the host's own deny (its values are your person's secrets: amsyos secret run gives them to a command, masked); before a shell command that asks for a power (amsyos grant ask), the host's own Allow/Deny, Allow approving it in the person's name; at start, a newer amsyos installed when one is out (at most one check a day, silent otherwise), the project's brief from the last sync written into the skill's brief.md and refreshed in the background; on a prompt, at most once a minute, what others in the workspace did that this project was not told yet (at most 5 lines, nothing on any error); before compaction, a checkpoint of open work; before the turn ends, a hold while a background task of this run (amsyos bg start) ended unread or is quiet, overdue or lost (until it is looked at, at most twice a state, never for a task that runs well), or a check set for later in this project is due (amsyos later). Deterministic, no model, quiet, within 3 s.",
   "hooks": {
     "SessionStart": [
       {
@@ -70,6 +70,16 @@
           {
             "type": "command",
             "command": "input=$(cat); case \"$input\" in *'grant ask'*|*approve_here*|*approve-here*) printf '%s' \"$input\" | amsyos grant hook-pre 2>/dev/null;; esac; true",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "input=$(cat); case \"$input\" in *.env*) printf '%s' \"$input\" | amsyos secret hook-pre 2>/dev/null;; esac; true",
             "timeout": 5
           }
         ]

@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING, Any
 from amsyos_cli import detach
 from amsyos_cli.common import CliError, Out, config_dir, credentials, obj, seq, short
 from amsyos_cli.instance import instance_of
-from amsyos_cli.secret import fetch, masked_pipe, specs_or_bound
+from amsyos_cli.secret import env_path, fetch, masked_pipe, specs_or_bound
 
 if TYPE_CHECKING:
     from amsyos_cli.api import Api
@@ -706,14 +706,17 @@ class _Supervisor:
         if not argv:
             raise OSError("no command")
         env = {**os.environ, "AMSYOS_BG_TASK": self.remote or self.folder.name}
-        # `--env`: the workspace's secrets, fetched now with the run's login (the spec file
-        # keeps their names only), given to the command and masked in its log (secret.py).
+        # `--env`: the workspace's secrets, read now from the project's .env on this machine
+        # (spec v3 §20; the spec file keeps their names only), their use reported with the
+        # run's login, given to the command and masked in its log (secret.py).
         # TODO(review): credentials — values held by this process, never written unmasked.
         pairs = [(str(p[0]), str(p[1])) for p in seq(self.spec.get("env")) if len(seq(p)) == 2]
         values: dict[str, str] = {}
         if pairs:
             try:
-                values = asyncio.run(fetch(list(dict.fromkeys(n for n, _ in pairs))))
+                kept = self.spec.get("env_file")
+                where = Path(str(kept)) if kept else env_path(Path(cwd))
+                values = asyncio.run(fetch(list(dict.fromkeys(n for n, _ in pairs)), where))
             except Exception as exc:
                 said = f": {short(exc.hint, 200)}" if isinstance(exc, CliError) else ""
                 raise OSError(f"its secrets were not fetched ({_code(exc)}{said})") from None
@@ -823,7 +826,8 @@ async def cmd_start(args: argparse.Namespace, out: Out) -> int:
         folder / SPEC,
         {"argv": argv, "cwd": str(cwd), "out": out_path, "instance": instance,
          "quiet_after_s": quiet_after, "kill_after_quiet_s": kill_after, "register": register,
-         "env": [[name, var] for name, var in secrets_env]},
+         "env": [[name, var] for name, var in secrets_env],
+         "env_file": str(env_path()) if secrets_env else None},
     )  # fmt: skip
     now = time.time()
     state: dict[str, Any] = {
@@ -1303,8 +1307,9 @@ def add_parsers(add: Any, common: argparse.ArgumentParser) -> dict[str, argparse
     )
     ps.add_argument(
         "--env", action="append", metavar="NAME[=VAR]",
-        help="a secret of the workspace in its environment (as NAME, or VAR), fetched by the "
-        "supervisor at start and masked in the log, as amsyos secret run does: against "
+        help="a secret of the workspace in its environment (as NAME, or VAR), read from the "
+        "project's .env by the supervisor at start and masked in the log, as amsyos secret run "
+        "does: against "
         "accidents, not an agent that means to print it; repeat for more",
     )  # fmt: skip
     ps.add_argument(  # not `command`: the top parser names the subcommand so (main.py)

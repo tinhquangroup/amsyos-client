@@ -12,6 +12,8 @@ the MCP client is loaded:
   unread or is quiet, overdue or lost (amsyos_cli/bg.py);
 - `amsyos grant hook-pre` (PreToolUse, Bash and PowerShell): an `amsyos grant ask` put to
   the person as the host's own Allow/Deny (amsyos_cli/granthook.py);
+- `amsyos secret hook-pre` (PreToolUse): a tool that would read or write a `.env` denied,
+  with what to do instead (amsyos_cli/envguard.py, spec v3 §20);
 - `amsyos later hook-stop` (Stop): holds the turn while a check set for later in this
   project is due, from this machine's copies only (amsyos_cli/later.py). Every other
   command, `work` included, runs in full.
@@ -102,6 +104,10 @@ def main() -> int:
         from amsyos_cli import granthook  # noqa: PLC0415 - the standard library only
 
         return granthook.pre_tool_use()
+    if words[:2] == ("secret", "hook-pre") and not {"-h", "--help"} & set(args):
+        from amsyos_cli import envguard  # noqa: PLC0415 - the standard library only
+
+        return envguard.pre_tool_use()
     if words[:2] == ("later", "hook-stop") and not {"-h", "--help"} & set(args):
         from amsyos_cli import later  # noqa: PLC0415 - the standard library only, no network
 

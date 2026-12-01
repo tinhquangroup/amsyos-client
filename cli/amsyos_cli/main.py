@@ -44,6 +44,8 @@ from amsyos_cli.common import (
     short,
 )
 from amsyos_cli.compare import cmd_compare
+from amsyos_cli.connection import add_parsers as add_connection
+from amsyos_cli.connection import run_tool, tool_of
 from amsyos_cli.deploy import (
     DEPLOY_NODE_HELP,
     check_card,
@@ -377,6 +379,16 @@ async def cmd_run(args: argparse.Namespace, out: Out) -> int:
     creds = credentials()
     async with Api(creds, out) as api:
         await _as_declared(api, args.service, params, texts=texts, local=local)
+        if tool_of(args.service) is not None:
+            # Spec v3 §20: a tool of the organisation's connection runs here, with the key
+            # from this machine's .env; AMSYOS keeps no key and refuses to run it itself.
+            if local:
+                raise CliError(
+                    "INVALID_INPUT",
+                    f"{', '.join(local)}: a tool of a connection takes no file from here; give "
+                    "its text or a URL",
+                )
+            return await run_tool(args.service, params, out, Path(args.out))
         # The key from the command, its params and the session: a file by its content.
         keyed = {
             k: (f"sha256:{sha256_of(local[k])}" if k in local else v) for k, v in params.items()
@@ -2210,7 +2222,8 @@ def parser() -> Parser:
     top.commands.update(add_bg(add, common))  # watched background tasks (2026-11-25)
     top.commands.update(add_later(add, common))  # checks set for later (2026-11-25)
     top.commands.update(add_goal(add))  # episodes and chains, spec v3 §19 (2026-12-01)
-    top.commands.update(add_secret(add, common))  # secrets kept out of the context (2026-11-25)
+    top.commands.update(add_secret(add, common))  # secrets: names in AMSYOS, values in .env (§20)
+    top.commands.update(add_connection(add, common))  # MCP servers called from here (v3 §20)
     top.commands.update(add_ask(add, common))  # requests across organisations (2026-11-25)
     top.commands.update(add_split(add, common))  # one job as many chunks (2026-11-26)
     add_schema(add)  # a structured input's JSON Schema, into the card (2026-11-26)
