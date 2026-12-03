@@ -217,7 +217,8 @@ struct Ctx {
     gateway: Url,
     http: reqwest::Client,
     server: bool,
-    slots: u32,
+    /// Node 2.1.14: the CPUs, for the slots the config says (`slots()`).
+    cpus: u32,
     out: mpsc::UnboundedSender<String>,
     running: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Node 2.1.9: which of `running` are node.exec commands (`MOST_EXECS`, beside the slots).
@@ -277,6 +278,13 @@ impl Ctx {
         Config::load(&self.node_dir).access()
     }
 
+    /// Node 2.1.14 (the owner, 2026-12-03: an AI client's jobs waited hours behind one
+    /// collection on a workstation of 1 slot): how many jobs at once, as the config says now
+    /// (`amsyos-node slots`), read at each job and beat; no restart.
+    fn slots(&self) -> u32 {
+        Config::load(&self.node_dir).slots(self.cpus)
+    }
+
     /// The level, the default `as_node`, the services that are on and the names of the
     /// folders allowed here (never their paths), as a hello or beat says them.
     fn said_now(&self) -> (Access, bool, Vec<String>, Vec<String>, String) {
@@ -284,7 +292,8 @@ impl Ctx {
         let (access, default, ids) = (cfg.access(), cfg.as_node_by_default(), Services::load(&self.node_dir).ids());
         let folders = cfg.folder_names();
         let ready = crate::secrets::ready_connections(&self.node_dir);
-        let key = format!("{}|{default}|{}|{}|{}", access.as_str(), ids.join(","), folders.join(","), ready.join(","));
+        let slots = cfg.slots(self.cpus);
+        let key = format!("{}|{default}|{}|{}|{}|{slots}", access.as_str(), ids.join(","), folders.join(","), ready.join(","));
         (access, default, ids, folders, key)
     }
 
@@ -298,7 +307,7 @@ impl Ctx {
             "t": t,
             "services": ids,
             "running": self.running_ids(),
-            "slots": self.slots,
+            "slots": self.slots(),
             "idle_s": idle,
             "load": sys::cpu_load(),
             "access": access.as_str(),
@@ -425,7 +434,7 @@ pub async fn run(allow_elevated: bool) -> Result<i32, String> {
         gateway,
         http: http()?,
         server: cfg.is_server(),
-        slots,
+        cpus: machine.cpus,
         out: tx,
         running: Mutex::new(HashMap::new()),
         execs: Mutex::new(HashSet::new()),
@@ -438,7 +447,7 @@ pub async fn run(allow_elevated: bool) -> Result<i32, String> {
     });
     info!(
         "AMSYOS Node {} — node {} of {}, a {}, {} slot(s), jobs in {}, Gateway {}",
-        env!("CARGO_PKG_VERSION"), cfg.node, cfg.org, cfg.kind, ctx.slots, jobs_root.display(), ws
+        env!("CARGO_PKG_VERSION"), cfg.node, cfg.org, cfg.kind, ctx.slots(), jobs_root.display(), ws
     );
     info!(
         "access level: {}{}",
@@ -687,6 +696,9 @@ async fn session(
                     }
                     if was.next() != Some(if default { "true" } else { "false" }) {
                         info!("the default as_node: {}", if default { "on" } else { "off" });
+                    }
+                    if before.rsplit('|').next() != key.rsplit('|').next() {
+                        info!("{} slot(s): jobs at once", ctx.slots());
                     }
                     let b = Value::Object(ctx.activity("beat")).to_string();
                     if let Err(e) = send_within(&mut ws, Message::text(b)).await {
@@ -978,8 +990,9 @@ fn take_job(ctx: &Arc<Ctx>, v: &Value) {
         return;
     }
     let busy = ids.len() - execs;
-    if exec.is_none() && busy as u32 >= ctx.slots {
-        ctx.refuse(id, &format!("no free slot ({busy} of {} running)", ctx.slots));
+    let slots = ctx.slots();
+    if exec.is_none() && busy as u32 >= slots {
+        ctx.refuse(id, &format!("no free slot ({busy} of {slots} running)"));
         return;
     }
     if (limits.gpu_job() || svc.gpu) && !ctx.server {

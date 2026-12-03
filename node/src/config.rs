@@ -320,7 +320,8 @@ pub struct Config {
     pub ws: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// How many jobs at once; by default 1 on a workstation, half the CPUs on a server.
+    /// How many jobs at once; by default 1 on a workstation, half the CPUs on a server. Set at
+    /// the machine (`amsyos-node slots`); a running node reads it at each job and beat (2.1.14).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
     /// The jobs folder chosen at `setup --jobs`; the default otherwise.

@@ -9,7 +9,8 @@ allowed, read in place (§6, spec v3 §8.3); a 2.0 node says none, and gets no s
 Node 2.1.4 plans with the memory its cgroup allows and says when a job ran out of it (§4).
 Node 2.1.5 removes a deployment from afar (`undeploy`, §5), frees the builds no deployment uses
 and says what each deployment holds of the disk (`disk`, §2 and §4). Node 2.1.6 sends the log
-it kept of a job when the kernel asks (`log`, §5); 2.1.7 keeps job logs 7 days (§5 `log`). 2.1.9: profiles (§4), Windows builds (§4), node.exec beside the slots (§5), self-update (§7).
+it kept of a job when the kernel asks (`log`, §5); 2.1.7 keeps job logs 7 days (§5 `log`). 2.1.9: profiles (§4), Windows builds (§4), node.exec beside the slots (§5), self-update (§7). 2.1.14: the person sets
+the slots at the machine (`amsyos-node slots <n>|auto`), and a running node takes them at once.
 Node 2.1.8 rides out a restart of AMSYOS: its jobs go on and are recorded as they ended (§2
 "When the connection drops", §3). A node that runs this program is of type `own` (spec v3 §17); a rented node, a machine
 AMSYOS rents for the organisation, does not run it.
@@ -76,7 +77,8 @@ jitter).
    - `services`: the service ids switched on at the machine (§4). The kernel places a job of
      a service only on a node that lists it.
    - `slots`: how many jobs it runs at once (a workstation 1, a server about half its CPUs;
-     the person may set it). AMSYOS believes 1 to 16 (2 when a node says none) and sends a node
+     the person sets it at the machine with `amsyos-node slots <n>|auto`, never from afar;
+     from 2.1.14 a running node takes it at its next job and says it within 2 s). AMSYOS believes 1 to 16 (2 when a node says none) and sends a node
      no more jobs than that at once; those jobs take none of the organisation's other slots.
    - `idle_s`: seconds since the person last used keyboard or mouse; `null` on a server or
      where it cannot be read. A workstation takes a job that needs or may use a GPU only

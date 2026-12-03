@@ -80,6 +80,11 @@ AMSYOS Node 2.1.9: this computer runs its organisation's services. Nothing dials
         switched on with --as-job, and an admin's node.deploy is as_node unless it says
         as_node: false. Jobs of an order and steps still run as amsyos-job. On needs an
         administrator; off, or any level below full (here or from afar), turns it off
+  amsyos-node slots [<n>|auto]
+        how many jobs this node runs at once, 1 to 64 (AMSYOS believes at most 16); auto,
+        the default, is 1 on a workstation and half the CPUs on a server. node.exec commands
+        run beside them (at most 2). A running node takes it at once (2.1.14); only here,
+        never from afar
   amsyos-node allow <name> <folder>
         let the organisation's jobs read this folder in place, read-only, as
         folder:<name>/<path> (a session of theirs needs the name in its grant). The Gateway
@@ -196,6 +201,7 @@ fn main() {
         Some("enable") => enable(rest),
         Some("disable") => disable(rest),
         Some("access") => access(rest),
+        Some("slots") => slots_cmd(rest),
         Some("allow") => allow(rest),
         Some("disallow") => disallow_folder(rest),
         Some("allowed") => allowed(),
@@ -772,6 +778,43 @@ fn access(args: &[String]) -> Result<i32, String> {
         );
     }
     println!("a running node says it to the Gateway within 2 s");
+    Ok(0)
+}
+
+/// Node 2.1.14 (the owner, 2026-12-03): `slots`, how many jobs at once, set at the machine only
+/// (a person's computer is theirs to share); a running node reads it at each job and beat.
+fn slots_cmd(args: &[String]) -> Result<i32, String> {
+    let a = Args::parse(args, &[], &[])?;
+    let (dir, owner) = sys::access_target()?;
+    if !dir.is_dir() {
+        return Err(format!("there is no node folder at {}: join this machine first", dir.display()));
+    }
+    let mut cfg = Config::load(&dir);
+    let cpus = machine::cpus();
+    let shown = |c: &Config| match c.slots {
+        Some(n) if n >= 1 => format!("{}", c.slots(cpus)) + if n > 64 { " (at most 64)" } else { "" },
+        _ => format!("auto: {}", c.slots(cpus)),
+    };
+    let was = shown(&cfg);
+    match a.pos.as_slice() {
+        [] => {
+            println!("slots: {was} (a {}, {cpus} CPUs)", if cfg.is_server() { "server" } else { "workstation" });
+            return Ok(0);
+        }
+        [v] if v == "auto" => cfg.slots = None,
+        [v] => match v.parse::<u32>() {
+            Ok(n) if (1..=64).contains(&n) => cfg.slots = Some(n),
+            _ => return Err("slots: a number from 1 to 64, or auto".into()),
+        },
+        _ => return Err(usage_of("slots")),
+    }
+    cfg.save(&dir)?;
+    sys::give_back(&dir.join(config::CONFIG_FILE), owner);
+    println!("slots: {} (was {was})", shown(&cfg));
+    if cfg.slots(cpus) > 16 {
+        println!("AMSYOS sends this node at most 16 jobs at once");
+    }
+    println!("a running node (2.1.14 or newer) takes it at once and says it to the Gateway within 2 s");
     Ok(0)
 }
 
